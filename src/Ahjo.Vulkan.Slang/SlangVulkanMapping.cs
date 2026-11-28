@@ -54,11 +54,11 @@ public static class SlangVulkanMapping
         {
             throw new NotSupportedException(
                 $"Vertex input '{attr.Name}' is a matrix ({attr.RowCount}x{attr.ColumnCount}). It occupies "
-                + $"{attr.SizeInLocations} consecutive vertex-input locations, but the per-location component count "
-                + "depends on the session's default matrix layout mode and only column-major has been verified against the "
-                + "emitted SPIR-V, so the VkFormat for each location is not derivable here (issue #166, OPEN-6). "
-                + "Declare the input as separate vector-typed fields, or fill VertexAttributeDescription by hand "
-                + "for this entry point.");
+                + $"{attr.SizeInLocations} consecutive vertex-input locations and this method returns a "
+                + "single VertexAttributeDescription. Declare the input as separate vector-typed "
+                + "fields, or fill one VertexAttributeDescription per location by hand: in a "
+                + "row-major session each of RowCount locations carries ColumnCount components, "
+                + "in a column-major session the reverse (issue #166, OPEN-6).");
         }
 
         if (attr.Kind != SlangTypeKind.SLANG_TYPE_KIND_VECTOR && attr.Kind != SlangTypeKind.SLANG_TYPE_KIND_SCALAR)

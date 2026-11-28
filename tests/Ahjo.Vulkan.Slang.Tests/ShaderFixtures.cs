@@ -87,7 +87,8 @@ internal static class ShaderFixtures
     /// <see cref="SlangOptimizationLevel.Default"/>, 245 at
     /// <see cref="SlangOptimizationLevel.High"/> and
     /// <see cref="SlangOptimizationLevel.Maximal"/>. With that library
-    /// withheld: 317 at all four.</para>
+    /// withheld: 317 at all four. Re-measured on <c>v2026.22</c> / win-x64
+    /// with the library present: the same four counts.</para>
     /// </remarks>
     public const string RedundantVertex = """
         [shader("vertex")]
@@ -1084,6 +1085,83 @@ internal static class ShaderFixtures
         float4 fragmentMain() : SV_Target
         {
             return float4(gPushB.scale, 0.0, 1.0);
+        }
+        """;
+
+    /// <summary>
+    /// Non-square matrices in std430 are what separate the two stride
+    /// derivations; a std140 constant buffer reports 16 either way and cannot.
+    /// </summary>
+    public const string MatrixLayouts = """
+        struct MatrixElem
+        {
+            float2x3 m23;
+            float2x4 m24;
+            float3x2 m32;
+            float4x4 m44;
+            row_major    float2x4 rowQualified;
+            column_major float2x4 colQualified;
+            float tail;
+        };
+        StructuredBuffer<MatrixElem> gElems;
+        RWStructuredBuffer<float> gOut;
+        [shader("compute")]
+        [numthreads(1, 1, 1)]
+        void computeMain()
+        {
+            MatrixElem e = gElems[0];
+            gOut[0] = e.m23[1][2] + e.m24[1][3] + e.m32[2][1] + e.m44[3][3]
+                    + e.rowQualified[1][3] + e.colQualified[1][3] + e.tail;
+        }
+        """;
+
+    /// <summary>
+    /// A struct inheriting a struct: an error under Slang 2026
+    /// (<c>E30811</c>), a warning before it (<c>E30816</c>).
+    /// </summary>
+    public const string StructInheritance = """
+        struct Base
+        {
+            float a;
+        };
+
+        struct Derived : Base
+        {
+            float b;
+        };
+
+        RWStructuredBuffer<float> gOut;
+
+        [shader("compute")]
+        [numthreads(1, 1, 1)]
+        void computeMain()
+        {
+            Derived value;
+            value.a = 1.0;
+            value.b = 2.0;
+            gOut[0] = value.a + value.b;
+        }
+        """;
+
+    /// <summary>
+    /// A library function with no <c>public</c>: visible to an importer only
+    /// when this module compiles under the legacy rules.
+    /// </summary>
+    public const string HelperWithoutPublic = """
+        float helper() { return 1.0; }
+        """;
+
+    /// <summary>Imports <c>helperLib</c> and calls its <c>helper()</c>.</summary>
+    public const string HelperCaller = """
+        import helperLib;
+
+        RWStructuredBuffer<float> gOut;
+
+        [shader("compute")]
+        [numthreads(1, 1, 1)]
+        void computeMain()
+        {
+            gOut[0] = helper();
         }
         """;
 

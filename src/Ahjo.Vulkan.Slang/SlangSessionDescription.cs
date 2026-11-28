@@ -1,15 +1,19 @@
+using Ahjo.Vulkan.Slang.Native;
+
 namespace Ahjo.Vulkan.Slang;
 
 /// <summary>
 /// What a <see cref="SlangSession"/> compiles for: one SPIR-V target, its
-/// profile, its optimization level, and where <c>import</c> looks for files.
+/// profile, its optimization level, the language version and default matrix
+/// layout its modules compile under, and where <c>import</c> looks for files.
 /// </summary>
 /// <remarks>
 /// <para><c>default(SlangSessionDescription)</c> is the configuration this
 /// package exists to produce: SPIR-V 1.5, Slang's default optimization level,
-/// direct SPIR-V emission on, no search paths. Every member below states what
-/// "unset" means, because a description struct whose zero value is invalid is
-/// a trap (issue #119's valid-by-default rule).</para>
+/// Slang 2026, row-major matrices (in Slang's naming), direct SPIR-V emission
+/// on, no search paths. Every member below states what "unset" means, because a
+/// description struct whose zero value is invalid is a trap (issue #119's
+/// valid-by-default rule).</para>
 /// </remarks>
 public readonly record struct SlangSessionDescription
 {
@@ -21,6 +25,19 @@ public readonly record struct SlangSessionDescription
     // glslang", which is both the slower path and the one that needs a native
     // library this package deliberately does not ship (spec E6 / OPEN-1).
     private readonly bool _viaGlslang;
+
+    // Stored as the offset from SlangOptimizationLevel.Default, so the zero
+    // value is the default (#280). Each default has one stored form, so record
+    // equality holds between `default` and an explicit default.
+    private readonly int _optimizationFromDefault;
+
+    // Stored as the offset from SlangLanguageStandard.Slang2026, so the zero
+    // value is the default (#280). One stored form, so record equality holds.
+    private readonly int _languageVersionFrom2026;
+
+    // False is row-major, so the zero value is the default (#280). UNKNOWN and
+    // ROW_MAJOR share that one stored form, so record equality holds.
+    private readonly bool _columnMajor;
 
     /// <summary>
     /// The SPIR-V profile name handed to <c>IGlobalSession::findProfile</c> —
@@ -40,10 +57,75 @@ public readonly record struct SlangSessionDescription
     public Utf8Name SpirvProfile { get; init; }
 
     /// <summary>
-    /// Optimization level for the target. Defaults to
-    /// <see cref="SlangOptimizationLevel.Default"/>.
+    /// Optimization level for the target. Unset, including on
+    /// <c>default(SlangSessionDescription)</c>, is
+    /// <see cref="SlangOptimizationLevel.Default"/>. Set
+    /// <see cref="SlangOptimizationLevel.None"/> for unoptimized output.
     /// </summary>
-    public SlangOptimizationLevel Optimization { get; init; }
+    /// <exception cref="ArgumentOutOfRangeException">The value is not a declared optimization level.</exception>
+    public SlangOptimizationLevel Optimization
+    {
+        get => _optimizationFromDefault + SlangOptimizationLevel.Default;
+        init => _optimizationFromDefault =
+            value is >= SlangOptimizationLevel.None and <= SlangOptimizationLevel.Maximal
+                ? value - SlangOptimizationLevel.Default
+                : throw new ArgumentOutOfRangeException(nameof(value), value, "Not a declared optimization level.");
+    }
+
+    /// <summary>
+    /// The language rules modules compile under. Unset is
+    /// <see cref="SlangLanguageStandard.Slang2026"/>. Set
+    /// <see cref="SlangLanguageStandard.Legacy"/> to compile existing shaders as
+    /// before.
+    /// </summary>
+    /// <remarks>
+    /// <para>A <c>#language</c> line in a module overrides the session for that
+    /// module, in both directions.</para>
+    /// <para>Under <see cref="SlangLanguageStandard.Slang2025"/> and later,
+    /// declarations used by an importer must be <c>public</c>.</para>
+    /// <para>The unset value is an explicit version number, so a Slang version
+    /// bump cannot change it.</para>
+    /// </remarks>
+    /// <exception cref="ArgumentOutOfRangeException">The value is not a declared language version.</exception>
+    public SlangLanguageStandard LanguageVersion
+    {
+        get => _languageVersionFrom2026 + SlangLanguageStandard.Slang2026;
+        init => _languageVersionFrom2026 =
+            value is SlangLanguageStandard.Legacy or SlangLanguageStandard.Slang2025 or SlangLanguageStandard.Slang2026
+                ? value - SlangLanguageStandard.Slang2026
+                : throw new ArgumentOutOfRangeException(nameof(value), value, "Not a declared language version.");
+    }
+
+    /// <summary>
+    /// The default layout for matrices that carry no <c>row_major</c> /
+    /// <c>column_major</c> qualifier. Unset (and
+    /// <see cref="SlangMatrixLayoutMode.SLANG_MATRIX_LAYOUT_MODE_UNKNOWN"/>) is
+    /// row-major in Slang's naming, and reads back as
+    /// <see cref="SlangMatrixLayoutMode.SLANG_MATRIX_LAYOUT_ROW_MAJOR"/>.
+    /// </summary>
+    /// <remarks>
+    /// <para><b>SPIR-V names it the other way round:</b> a Slang row-major matrix
+    /// is decorated <c>ColMajor</c> in the emitted module.</para>
+    /// <para><b><c>slangc</c> defaults to column-major</b>, so an unqualified
+    /// matrix compiled there is laid out differently from one compiled by a
+    /// default session.</para>
+    /// <para><see cref="SlangBufferMember.MatrixLayout"/> reports the layout each
+    /// reflected matrix member ended up with.</para>
+    /// </remarks>
+    /// <exception cref="ArgumentOutOfRangeException">The value is not a declared matrix layout.</exception>
+    public SlangMatrixLayoutMode MatrixLayout
+    {
+        get => _columnMajor
+            ? SlangMatrixLayoutMode.SLANG_MATRIX_LAYOUT_COLUMN_MAJOR
+            : SlangMatrixLayoutMode.SLANG_MATRIX_LAYOUT_ROW_MAJOR;
+        init => _columnMajor = value switch
+        {
+            SlangMatrixLayoutMode.SLANG_MATRIX_LAYOUT_MODE_UNKNOWN
+                or SlangMatrixLayoutMode.SLANG_MATRIX_LAYOUT_ROW_MAJOR => false,
+            SlangMatrixLayoutMode.SLANG_MATRIX_LAYOUT_COLUMN_MAJOR => true,
+            _ => throw new ArgumentOutOfRangeException(nameof(value), value, "Not a declared matrix layout."),
+        };
+    }
 
     /// <summary>
     /// Emit SPIR-V directly from Slang's own backend rather than routing

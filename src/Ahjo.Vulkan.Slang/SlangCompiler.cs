@@ -161,12 +161,23 @@ public sealed unsafe class SlangCompiler : IDisposable
             target.flags = description.EmitSpirvDirectly ? SlangApi.SLANG_TARGET_FLAG_GENERATE_SPIRV_DIRECTLY : 0u;
             target.compilerOptionEntryCount = (uint)options.Length;
 
+            // The language version must be a SESSION entry: on the target it
+            // is silently ignored (measured, v2026.22). Slang copies the value
+            // during createSession, so a local is enough.
+            CompilerOptionEntry languageVersion = default;
+            languageVersion.name = CompilerOptionName.LanguageVersion;
+            languageVersion.value.kind = CompilerOptionValueKind.Int;
+            languageVersion.value.intValue0 = (int)description.LanguageVersion;
+
             SessionDesc desc = default;
             desc.structureSize = (nuint)sizeof(SessionDesc);
             desc.targets = &target;
             desc.targetCount = 1;
             desc.searchPaths = searchPaths?.Pointers;
             desc.searchPathCount = searchPaths?.Count ?? 0;
+            desc.compilerOptionEntries = &languageVersion;
+            desc.compilerOptionEntryCount = 1;
+            desc.defaultMatrixLayoutMode = description.MatrixLayout;
 
             ISession* session = null;
             int rc;

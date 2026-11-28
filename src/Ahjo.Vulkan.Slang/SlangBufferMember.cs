@@ -109,18 +109,22 @@ public readonly record struct SlangBufferMember
     /// </summary>
     /// <remarks>
     /// <para>The difference between a correct transform and a transposed one,
-    /// with no other symptom. Measured on <c>v2026.14.1</c> with a default
-    /// session: Slang reports <c>SLANG_MATRIX_LAYOUT_ROW_MAJOR</c>.</para>
-    /// <para><b>Do not be alarmed that the emitted SPIR-V decorates the same
-    /// member <c>ColMajor</c>.</b> The two conventions are inverted and are not
-    /// in conflict. Slang's <c>ROW_MAJOR</c> means row <c>j</c> lives at
+    /// with no other symptom. It is the member's own <c>row_major</c> /
+    /// <c>column_major</c> qualifier when it has one, and otherwise
+    /// <see cref="SlangSessionDescription.MatrixLayout"/>, whose unset value is
+    /// <c>SLANG_MATRIX_LAYOUT_ROW_MAJOR</c>.</para>
+    /// <para><b>Do not be alarmed that the emitted SPIR-V decorates a Slang
+    /// row-major member <c>ColMajor</c>.</b> The two conventions are inverted and
+    /// are not in conflict. Slang's <c>ROW_MAJOR</c> means row <c>j</c> lives at
     /// <see cref="Offset"/> <c>+ j *</c> <see cref="MatrixStride"/>; Slang emits
     /// the SPIR-V matrix type <em>transposed</em>, so a SPIR-V "column" is a
     /// Slang row, and <c>ColMajor</c> on that transposed type states the very
     /// same byte layout. They agree about bytes and disagree about words. The
-    /// byte-level statement — <c>Size == RowCount * MatrixStride</c> — is what a
-    /// caller should build against, and
-    /// <c>BufferLayout_Matrix_ReportsLayoutMode</c> asserts it.</para>
+    /// byte-level statement — <c>Size == RowCount * MatrixStride</c> for
+    /// row-major and <c>Size == ColumnCount * MatrixStride</c> for
+    /// column-major — is what a caller should build against.
+    /// <c>BufferLayout_Matrix_ReportsLayoutMode</c> asserts the row-major
+    /// form.</para>
     /// </remarks>
     public SlangMatrixLayoutMode MatrixLayout { get; init; }
 
@@ -129,14 +133,18 @@ public readonly record struct SlangBufferMember
     /// <see cref="MatrixLayout"/>) of a matrix member.
     /// </summary>
     /// <remarks>
-    /// Slang exposes no dedicated getter for this. Measured on
-    /// <c>v2026.14.1</c> / win-x64, <c>GetElementTypeLayout</c> on a
-    /// <c>float4x4</c>'s type layout yields the row vector's layout, whose
-    /// <c>UNIFORM</c> stride is <c>16</c> — that is the derivation used here.
-    /// <c>GetElementStride</c> on the matrix itself returns <c>0</c>. It is
-    /// deliberately <b>not</b> derived from <c>Size / RowCount</c>: a guess
-    /// about a matrix stride has no symptom until the transform comes out
-    /// transposed. <c>0</c> when Slang gives nothing to derive it from.
+    /// <para>Slang exposes no dedicated getter for this, and
+    /// <c>GetElementStride</c> on the matrix itself returns <c>0</c>, so it is
+    /// derived according to <see cref="MatrixLayout"/>.</para>
+    /// <para>Row-major: the <c>UNIFORM</c> stride of the row vector's layout,
+    /// which is what <c>GetElementTypeLayout</c> on the matrix's type layout
+    /// yields (measured on <c>v2026.14.1</c> / win-x64, <c>16</c> for a
+    /// <c>float4x4</c>).</para>
+    /// <para>Column-major: <c>Size / ColumnCount</c>. The element type layout is
+    /// still the row vector there, so its stride is the wrong vector's.</para>
+    /// <para>Both are pinned against the emitted SPIR-V by
+    /// <c>BufferLayout_Matrix_StrideMatchesTheEmittedSpirv</c>. <c>0</c> when
+    /// Slang gives nothing to derive it from.</para>
     /// </remarks>
     public uint MatrixStride { get; init; }
 

@@ -308,7 +308,7 @@ public sealed class SlangBufferLayoutTests
 
         Assert.True(compiled.MaterialLayout().TryGetMember("Transform", out SlangBufferMember transform));
 
-        // Measured on v2026.14.1 / win-x64 with a default SlangSessionDescription.
+        // Measured on v2026.14.1 / win-x64 with MatrixLayout unset (row-major).
         // Note that the emitted SPIR-V decorates this same member ColMajor —
         // the two conventions are inverted and do not disagree. See
         // SlangBufferMember.MatrixLayout.
@@ -326,6 +326,101 @@ public sealed class SlangBufferLayoutTests
         // is what a caller actually needs, and it is true whichever word each
         // side uses.
         Assert.Equal(transform.Size, transform.RowCount * transform.MatrixStride);
+    }
+
+    /// <summary>
+    /// Reflected matrix offsets, strides and layouts against the member
+    /// decorations in the module Slang emitted, under both session layouts.
+    /// </summary>
+    /// <remarks>
+    /// The expected arrays are in the order <c>m23, m24, m32, m44,
+    /// rowQualified, colQualified</c>. They are literals so that a regression
+    /// which moves reflection and the SPIR-V together still shows.
+    /// </remarks>
+    [Theory]
+    [InlineData(
+        SlangMatrixLayoutMode.SLANG_MATRIX_LAYOUT_ROW_MAJOR,
+        new uint[] { 0, 32, 64, 96, 160, 192 },
+        new uint[] { 16, 16, 8, 16, 16, 8 })]
+    [InlineData(
+        SlangMatrixLayoutMode.SLANG_MATRIX_LAYOUT_COLUMN_MAJOR,
+        new uint[] { 0, 24, 64, 96, 160, 192 },
+        new uint[] { 8, 8, 16, 16, 16, 8 })]
+    public void BufferLayout_Matrix_StrideMatchesTheEmittedSpirv(
+        SlangMatrixLayoutMode sessionLayout,
+        uint[] expectedOffsets,
+        uint[] expectedStrides)
+    {
+        using var compiled = Compiled.Compile(
+            "matrixStride",
+            ShaderFixtures.MatrixLayouts,
+            new SlangSessionDescription { MatrixLayout = sessionLayout });
+
+        SlangReflection reflection = compiled.Program.Reflection;
+
+        Assert.True(reflection.TryGetBufferLayout(reflection.SetIndex(0), 0, out SlangBufferLayout? layout));
+        Assert.Equal("gElems", layout.Name);
+
+        var spirv = new Dictionary<string, (bool RowMajorDecorated, uint MatrixStride, uint Offset)>(StringComparer.Ordinal);
+
+        foreach ((string memberName, bool rowMajorDecorated, uint matrixStride, uint offset) in
+            SpirvDecorations.ReadMatrixMembers(compiled.Program.Spirv(0)))
+        {
+            _output.WriteLine(
+                $"SPIR-V {memberName} Offset={offset} MatrixStride={matrixStride} "
+                + (rowMajorDecorated ? "RowMajor" : "ColMajor"));
+
+            Assert.False(spirv.ContainsKey(memberName), $"'{memberName}' is decorated in two structs.");
+
+            spirv[memberName] = (rowMajorDecorated, matrixStride, offset);
+        }
+
+        int compared = 0;
+
+        foreach (SlangBufferMember member in layout.Members)
+        {
+            if (member.Kind != SlangTypeKind.SLANG_TYPE_KIND_MATRIX)
+            {
+                continue;
+            }
+
+            Assert.True(spirv.TryGetValue(member.Name, out var decorated), $"'{member.Name}' is not decorated at all.");
+
+            _output.WriteLine(
+                $"reflected {member.Name} Offset={member.Offset} MatrixStride={member.MatrixStride} {member.MatrixLayout}");
+
+            Assert.Equal(decorated.Offset, member.Offset);
+            Assert.True(
+                decorated.MatrixStride == member.MatrixStride,
+                $"'{member.Name}': SPIR-V MatrixStride {decorated.MatrixStride}, reflected {member.MatrixStride}.");
+
+            // The documented inversion: Slang's column-major is SPIR-V's RowMajor.
+            Assert.Equal(
+                decorated.RowMajorDecorated,
+                member.MatrixLayout == SlangMatrixLayoutMode.SLANG_MATRIX_LAYOUT_COLUMN_MAJOR);
+
+            compared++;
+        }
+
+        Assert.Equal(6, compared);
+
+        string[] names = ["m23", "m24", "m32", "m44", "rowQualified", "colQualified"];
+
+        for (int i = 0; i < names.Length; i++)
+        {
+            Assert.True(layout.TryGetMember(names[i], out SlangBufferMember member), $"No member '{names[i]}'.");
+            Assert.Equal(expectedOffsets[i], member.Offset);
+            Assert.Equal(expectedStrides[i], member.MatrixStride);
+
+            SlangMatrixLayoutMode expectedLayout = names[i] switch
+            {
+                "rowQualified" => SlangMatrixLayoutMode.SLANG_MATRIX_LAYOUT_ROW_MAJOR,
+                "colQualified" => SlangMatrixLayoutMode.SLANG_MATRIX_LAYOUT_COLUMN_MAJOR,
+                _ => sessionLayout,
+            };
+
+            Assert.Equal(expectedLayout, member.MatrixLayout);
+        }
     }
 
     [Fact]
@@ -417,12 +512,15 @@ public sealed class SlangBufferLayoutTests
         public SlangProgram Program { get; }
 
         public static Compiled Compile(string moduleName, string source)
+            => Compile(moduleName, source, default);
+
+        public static Compiled Compile(string moduleName, string source, in SlangSessionDescription description)
         {
             SlangCompiler compiler = SlangCompiler.Create();
 
             try
             {
-                SlangSession session = compiler.CreateSession(default);
+                SlangSession session = compiler.CreateSession(description);
                 SlangProgram program = session.Compile(new SlangCompileRequest
                 {
                     ModuleName = moduleName,

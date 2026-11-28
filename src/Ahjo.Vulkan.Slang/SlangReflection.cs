@@ -1485,7 +1485,16 @@ public sealed unsafe class SlangReflection
                 SlangReflectionTypeLayout* rowLayout =
                     SlangApi.spReflectionTypeLayout_GetElementTypeLayout(fieldTypeLayout);
 
-                if (rowLayout != null)
+                // The element type layout is the row vector under both layouts,
+                // so for column-major it gives the wrong vector's stride
+                // (float2x4: 16 where SPIR-V says 8). Size / ColumnCount is
+                // pinned against SPIR-V by
+                // BufferLayout_Matrix_StrideMatchesTheEmittedSpirv.
+                if (matrixLayout == SlangMatrixLayoutMode.SLANG_MATRIX_LAYOUT_COLUMN_MAJOR)
+                {
+                    matrixStride = sized && columns != 0 && size % columns == 0 ? size / columns : 0;
+                }
+                else if (rowLayout != null)
                 {
                     nuint stride = SlangApi.spReflectionTypeLayout_GetStride(
                         rowLayout, SlangParameterCategory.SLANG_PARAMETER_CATEGORY_UNIFORM);
