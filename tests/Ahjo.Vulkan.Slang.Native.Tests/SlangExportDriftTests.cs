@@ -49,6 +49,14 @@ public sealed class SlangExportDriftTests
         "spReflection_getEntryPointByIndex",
         "spReflection_getGlobalParamsTypeLayout",
 
+        // Where the implicit constant buffer of a wrapped global scope goes
+        // (SlangReflection.UnwrapGlobalScope, issue #180).
+        "spReflection_getGlobalParamsVarLayout",
+
+        // The set DescriptorHandle's heap uses
+        // (SlangReflection.TryGetBindlessHeap, issue #255).
+        "spReflection_getBindlessSpaceIndex",
+
         // Composition: SlangProgramBuilder.AddTypeConformance resolves both of
         // its type names against the composite's layout before it can call
         // createTypeConformanceComponentType.
@@ -103,6 +111,10 @@ public sealed class SlangExportDriftTests
         "spReflectionTypeLayout_getBindingRangeImageFormat",
         "spReflectionTypeLayout_isBindingRangeSpecializable",
 
+        // Which binding ranges a field owns, for the descriptor space correction
+        // (SlangReflection.CollectSpaceCorrections, issue #180).
+        "spReflectionTypeLayout_getFieldBindingRangeOffset",
+
         // Struct-typed vertex inputs: one level of recursion, locations
         // accumulating parent offset + field offset. The same two calls walk a
         // buffer's members (SlangReflection.AppendMembers).
@@ -116,6 +128,11 @@ public sealed class SlangExportDriftTests
         "spReflectionTypeLayout_GetMatrixLayoutMode",
         "spReflectionType_GetName",
 
+        // Whether an interface in a buffer declares [anyValueSize(N)], which
+        // decides whether its layout can be reported
+        // (SlangReflection.CheckInterfaces, issue #255).
+        "spReflectionType_FindUserAttributeByName",
+
         // Types: what a vertex attribute's VkFormat is derived from.
         "spReflectionType_GetKind",
         "spReflectionType_GetElementCount",
@@ -128,6 +145,7 @@ public sealed class SlangExportDriftTests
         "spReflectionVariableLayout_GetVariable",
         "spReflectionVariableLayout_GetTypeLayout",
         "spReflectionVariableLayout_GetOffset",
+        "spReflectionVariableLayout_GetSpace",
         "spReflectionVariableLayout_GetSemanticName",
         "spReflectionVariableLayout_GetSemanticIndex",
         "spReflectionVariable_GetName",
@@ -143,6 +161,13 @@ public sealed class SlangExportDriftTests
         "spReflectionEntryPoint_getComputeThreadGroupSize",
         "spReflectionEntryPoint_getParameterCount",
         "spReflectionEntryPoint_getParameterByIndex",
+
+        // Entry-point uniform parameters (SlangReflection.WalkEntryPointScopes,
+        // issue #255): the scope itself, and the category list that says whether
+        // its constant-buffer wrapper is a push-constant block.
+        "spReflectionEntryPoint_getVarLayout",
+        "spReflectionTypeLayout_GetCategoryCount",
+        "spReflectionTypeLayout_GetCategoryByIndex",
 
         // SlangReflection.ToJson — the diagnostics escape hatch for what the
         // typed surface does not cover.

@@ -394,6 +394,108 @@ public static class SlangVulkanMapping
     }
 
     /// <summary>
+    /// Maps Slang's bindless heap — as returned by
+    /// <c>SlangReflection.TryGetBindlessHeap</c> — into a
+    /// <c>DescriptorBinding[]</c> for the descriptor set layout at
+    /// <see cref="SlangBindlessHeap.Set"/>, asking <paramref name="capacity"/>
+    /// for the descriptor count of each binding.
+    /// </summary>
+    /// <remarks>
+    /// <para>One <c>DescriptorBinding</c> per slot, ascending, with the union of
+    /// the slot's stages. <paramref name="capacity"/> is asked once per slot with
+    /// a <see cref="SlangDescriptorBinding"/> that carries the slot, the slot's
+    /// first Slang type, those stages, the name
+    /// <c>__slang_resource_heap</c> and an unbounded count.</para>
+    /// <para><b>A slot that holds more than one Vulkan descriptor type is
+    /// refused</b>, before <paramref name="capacity"/> is asked about anything.
+    /// Slang puts every non-sampler, non-combined descriptor on binding 2 and by
+    /// default assumes <c>VK_EXT_mutable_descriptor_type</c>.</para>
+    /// <para><c>BindingFlags</c> is left at <c>DescriptorBindingFlags.None</c>,
+    /// as <see cref="MapBinding(SlangDescriptorBinding, uint)"/> documents: set
+    /// the bindless flags yourself.</para>
+    /// </remarks>
+    /// <exception cref="ArgumentNullException">
+    /// <paramref name="heap"/> or <paramref name="capacity"/> is null.
+    /// </exception>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// <paramref name="capacity"/> returned zero.
+    /// </exception>
+    /// <exception cref="NotSupportedException">
+    /// A slot holds several descriptor types, or a type has no Vulkan descriptor
+    /// equivalent.
+    /// </exception>
+    public static DescriptorBinding[] MapBindings(this SlangBindlessHeap heap, SlangUnboundedCapacity capacity)
+    {
+        ArgumentNullException.ThrowIfNull(heap);
+        ArgumentNullException.ThrowIfNull(capacity);
+
+        ReadOnlySpan<SlangBindlessBinding> entries = heap.Bindings;
+
+        // Every slot is checked before capacity is asked about any: a refused
+        // heap must not leave the caller having reserved descriptors for it.
+        var slots = new List<(SlangDescriptorBinding Query, VkDescriptorType Type)>();
+        var types = new List<VkDescriptorType>();
+
+        // The entries are ordered by slot, so each slot is one contiguous run.
+        for (int i = 0; i < entries.Length;)
+        {
+            SlangBindlessBinding first = entries[i];
+            ShaderStages stages = ShaderStages.None;
+
+            types.Clear();
+
+            for (; i < entries.Length && entries[i].Slot == first.Slot; i++)
+            {
+                VkDescriptorType type = MapBindingType(entries[i].Type);
+
+                if (!types.Contains(type))
+                {
+                    types.Add(type);
+                }
+
+                stages |= entries[i].Stages;
+            }
+
+            if (types.Count > 1)
+            {
+                throw new NotSupportedException(
+                    $"Descriptor heap binding {first.Slot} (set {heap.Set}) holds {string.Join(", ", types)}. One Vulkan binding can hold several descriptor types only as VK_DESCRIPTOR_TYPE_MUTABLE_EXT (VK_EXT_mutable_descriptor_type), which Ahjo.Vulkan does not support. Build this set layout yourself, or use handles whose descriptor types do not share a binding.");
+            }
+
+            slots.Add((
+                new SlangDescriptorBinding
+                {
+                    Slot = first.Slot,
+                    Type = first.Type,
+                    Stages = stages,
+                    Name = "__slang_resource_heap",
+                    Count = SlangDescriptorCount.Unbounded,
+                },
+                types[0]));
+        }
+
+        var result = new DescriptorBinding[slots.Count];
+
+        for (int i = 0; i < slots.Count; i++)
+        {
+            (SlangDescriptorBinding query, VkDescriptorType type) = slots[i];
+            uint count = capacity(query);
+
+            ArgumentOutOfRangeException.ThrowIfZero(count, nameof(capacity));
+
+            result[i] = new DescriptorBinding
+            {
+                Slot = query.Slot,
+                Type = type,
+                Count = count,
+                Stages = query.Stages,
+            };
+        }
+
+        return result;
+    }
+
+    /// <summary>
     /// Maps a program's reflected push-constant ranges — as returned by
     /// <c>SlangReflection.PushConstantRanges</c> — into a
     /// <c>PushConstantRange[]</c> suitable for

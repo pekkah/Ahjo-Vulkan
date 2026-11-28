@@ -3,7 +3,8 @@ namespace Ahjo.Vulkan.Slang;
 /// <summary>
 /// Thrown when Slang refuses to produce something: a module that will not
 /// parse or check, an entry point that does not exist at the requested stage,
-/// a composite that will not link, or a target that will not codegen.
+/// a composite that will not link, or a target that will not codegen. Also
+/// thrown when this package refuses SPIR-V that Slang produced (#255).
 /// </summary>
 /// <remarks>
 /// <para><see cref="Diagnostics"/> carries the compiler's own text, verbatim

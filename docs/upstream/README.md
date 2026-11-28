@@ -22,6 +22,8 @@ needed.
 | File | Upstream | Status |
 |---|---|---|
 | `slang-getbindingrangeimageformat-crash.{md,cpp}` | shader-slang/slang | Not filed. Tracked as #181. Guard: `SlangReflection.ImageFormatOf`. The incidental fix in PR [#11344](https://github.com/shader-slang/slang/pull/11344) was closed unmerged (2026-10-09). Its takeover [#13537](https://github.com/shader-slang/slang/pull/13537) merged 2026-10-15 with the null-safe helper and was reverted the next day ([#13712](https://github.com/shader-slang/slang/pull/13712)). The re-land, [#13987](https://github.com/shader-slang/slang/pull/13987), is open and null-safe but adds no existential test; see "Prior art upstream" in the report. Repro last re-run 2026-11-13 against the pinned `v2026.22`: still crashes on win-x64 (`0xC0000005`, 3/3) and on linux-x64 (SIGSEGV, 3/3). |
+| `slang-singleton-conformance-opaque-bitcast.{md,slang}` | shader-slang/slang | Not filed. Tracked as #255. Guard: `SlangProgram.Spirv` / `SlangOpaqueBitcast`. Measured 2026-11-28 on the pinned `v2026.22`: a single conformance to a resource-carrying implementation emits invalid SPIR-V with no diagnostic. |
+| `slang-rwstructuredbuffer-interface-copy.{md,slang}` | shader-slang/slang | Not filed. Tracked as #255. Guard: `SlangProgram.Spirv` / `SlangMismatchedCopy`. Measured 2026-11-28 on the pinned `v2026.22`: reading an interface-typed field from an `RWStructuredBuffer` element emits invalid SPIR-V (`OpCopyLogical`) with no diagnostic. |
 
 **#170 has no file here yet.** It tracks the `IComponentType::specialize`
 segfault: an interface-typed `ParameterBlock`, crashing in
@@ -34,9 +36,14 @@ type must carry resources for it to reproduce) are recorded in
 
 ## Re-testing after a version bump
 
-The Slang repro builds against the pinned release archives the build already
+The Slang C++ repro builds against the pinned release archives the build already
 downloads — see `native/slang/downloaded/<rid>/` for the headers and libraries,
 and `Directory.Build.props` for the pinned version and its checksums. Build and
 run instructions are in each report. A repro that stops crashing is the signal
 that the corresponding workaround can be removed; delete the guard, keep a test
 that exercises the previously fatal call, and bump the pin in the same change.
+
+The `slang-singleton-conformance-opaque-bitcast` and
+`slang-rwstructuredbuffer-interface-copy` repros compile nothing of ours: each
+needs only the staged `slangc` (`native/slang/tool/<rid>/`) and `spirv-val`.
+Each report says what result retires its guard.

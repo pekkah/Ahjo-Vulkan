@@ -16,7 +16,8 @@ namespace Ahjo.Vulkan.Slang.Tests;
 /// naming and decoration opcodes (<c>DescriptorSet</c>, <c>Binding</c>,
 /// <c>Location</c>, <c>Offset</c>, and for
 /// <see cref="ReadMatrixMembers"/> <c>RowMajor</c>, <c>ColMajor</c> and
-/// <c>MatrixStride</c>), plus, for
+/// <c>MatrixStride</c>), the array and struct types with <c>ArrayStride</c> for
+/// <see cref="ReadArrayStrides"/>, plus, for
 /// <see cref="ReadAbortMessageLayout"/>, the scalar, vector, array and struct
 /// type opcodes, <c>OpConstant</c> / <c>OpConstantComposite</c> and
 /// <c>OpAbortKHR</c>. Anything else it steps over.</para>
@@ -33,6 +34,7 @@ internal static class SpirvDecorations
     private const uint OpTypeFloat = 22;
     private const uint OpTypeVector = 23;
     private const uint OpTypeArray = 28;
+    private const uint OpTypeRuntimeArray = 29;
     private const uint OpTypeStruct = 30;
     private const uint OpConstant = 43;
     private const uint OpConstantComposite = 44;
@@ -43,6 +45,7 @@ internal static class SpirvDecorations
 
     private const uint DecorationRowMajor = 4;
     private const uint DecorationColMajor = 5;
+    private const uint DecorationArrayStride = 6;
     private const uint DecorationMatrixStride = 7;
     private const uint DecorationLocation = 30;
     private const uint DecorationBinding = 33;
@@ -308,6 +311,57 @@ internal static class SpirvDecorations
             }
 
             result.Add((name, isRowMajor, stride, offset));
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// Every <c>ArrayStride</c> whose array element is a struct, with the
+    /// element struct's <c>OpName</c> — for a structured buffer, the distance
+    /// between two elements.
+    /// </summary>
+    public static List<(string ElementStructName, uint Stride)> ReadArrayStrides(ReadOnlySpan<uint> words)
+    {
+        Dictionary<uint, string> names = ReadNames(words);
+        var structs = new HashSet<uint>();
+        var elements = new Dictionary<uint, uint>();
+        var strides = new List<(uint Type, uint Stride)>();
+
+        foreach (Instruction instruction in Instructions(words))
+        {
+            ReadOnlySpan<uint> o = instruction.Operands;
+
+            switch (instruction.Opcode)
+            {
+                case OpTypeStruct when o.Length >= 1:
+                    structs.Add(o[0]);
+
+                    break;
+
+                case OpTypeArray or OpTypeRuntimeArray when o.Length >= 2:
+                    elements[o[0]] = o[1];
+
+                    break;
+
+                case OpDecorate when o.Length >= 3 && o[1] == DecorationArrayStride:
+                    strides.Add((o[0], o[2]));
+
+                    break;
+
+                default:
+                    break;
+            }
+        }
+
+        var result = new List<(string, uint)>();
+
+        foreach ((uint type, uint stride) in strides)
+        {
+            if (elements.TryGetValue(type, out uint element) && structs.Contains(element))
+            {
+                result.Add((names.TryGetValue(element, out string? name) ? name : $"<id {element}>", stride));
+            }
         }
 
         return result;

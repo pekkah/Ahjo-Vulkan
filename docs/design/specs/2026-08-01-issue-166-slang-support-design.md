@@ -649,6 +649,11 @@ produces. `slang.h:5370-5377` documents this invariance explicitly.
   `[module, module, vsEP, fsEP, conformance]` linked and produced a valid
   1169-word module.
 
+> **Note, 2026-11-28 (#255).** The conformance route was measured valid for
+> plain-data implementations only. On `v2026.22` a single conformance to a
+> resource-carrying implementation emits invalid SPIR-V. See the
+> [issue-255 spec](2026-11-28-issue-255-conformance-resources-design.md).
+
 ### E15. Reflection reports the declared union, not the used subset
 
 A program declaring both `ParameterBlock<Glossy> gGlossyBlock` and
@@ -1243,6 +1248,12 @@ correctness consequence E14 forces.
    `ParameterBlock` case. `specialize()` on that same case **segfaults the
    process** in Slang's type-legalization pass (E14, with a stack trace) — an API
    whose failure mode is SIGSEGV cannot ship behind a `try`.
+
+   > **Note, 2026-11-28 (#255).** The conformance route was measured valid for
+   > plain-data implementations only. On `v2026.22` a single conformance to a
+   > resource-carrying implementation emits invalid SPIR-V. See the
+   > [issue-255 spec](2026-11-28-issue-255-conformance-resources-design.md).
+
 3. **A pre-flight guard, because a crash must become an exception.** Should a
    later phase expose `Specialize`, it must first walk the *unspecialized*
    composite's layout and throw `NotSupportedException` naming the parameter if

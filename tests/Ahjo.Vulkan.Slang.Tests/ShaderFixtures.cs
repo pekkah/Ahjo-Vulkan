@@ -1194,4 +1194,612 @@ internal static class ShaderFixtures
             output[tid.xy] = float4(hit, hit, hit, 1.0);
         }
         """;
+
+    // The pieces the resource-conformance fixtures below are assembled from, so
+    // that every fixture declaring one of these implementations declares the
+    // same one (issue #255).
+
+    private const string ResourceSurfaceInterface = """
+        interface ISurface
+        {
+            float4 shade(float3 normal, float2 uv);
+        };
+        """;
+
+    private const string ResourceGlossy = """
+        struct Glossy : ISurface
+        {
+            float4 tint;
+            Texture2D albedo;
+            SamplerState samp;
+            float4 shade(float3 normal, float2 uv) { return tint * albedo.Sample(samp, uv) * float4(normal, 1.0); }
+        };
+        """;
+
+    private const string ResourceLayered = """
+        struct Layered : ISurface
+        {
+            float4 tint;
+            Texture2D baseColor;
+            Texture2D detail;
+            Texture2D mask;
+            SamplerState samp;
+            float4 shade(float3 normal, float2 uv)
+            {
+                return tint * lerp(baseColor.Sample(samp, uv), detail.Sample(samp, uv), mask.Sample(samp, uv).r) * float4(normal, 1.0);
+            }
+        };
+        """;
+
+    private const string ResourceMatte = """
+        struct Matte : ISurface
+        {
+            float4 albedo;
+            float4 shade(float3 normal, float2 uv) { return albedo * float4(uv, 0.0, 1.0); }
+        };
+        """;
+
+    private const string SurfaceFragmentEntry = """
+        [shader("fragment")]
+        float4 fragmentMain(float3 normal : NORMAL, float2 uv : TEXCOORD0) : SV_Target
+        {
+            return gSurface.shade(normal, uv);
+        }
+        """;
+
+    private const string InterfaceSurfaceBlockAndEntry =
+        "ParameterBlock<ISurface> gSurface;\n\n" + SurfaceFragmentEntry;
+
+    /// <summary>
+    /// An interface-typed <c>ParameterBlock</c> with two resource-carrying
+    /// implementations (<c>Glossy</c>, <c>Layered</c>) and one plain-data one
+    /// (<c>Matte</c>). Pins where the refusal lands for each conformance set:
+    /// this package's guard for one resource-carrying type, Slang's
+    /// <c>E41014</c> for two, and a valid module for <c>Matte</c> alone (#255).
+    /// </summary>
+    public const string InterfaceResourceSurfaceModule =
+        ResourceSurfaceInterface + "\n\n"
+        + ResourceGlossy + "\n\n"
+        + ResourceLayered + "\n\n"
+        + ResourceMatte + "\n\n"
+        + InterfaceSurfaceBlockAndEntry;
+
+    /// <summary>
+    /// An implementation that declares resources and never reads them. Pins that
+    /// the guard follows the emitted cast rather than the field list: refused
+    /// unoptimized, valid once the optimizer removes the cast (#255).
+    /// </summary>
+    public const string InterfaceUnusedResourceModule =
+        ResourceSurfaceInterface + "\n\n"
+        + """
+        struct Unused : ISurface
+        {
+            float4 tint;
+            Texture2D albedo;
+            SamplerState samp;
+            float4 shade(float3 normal, float2 uv) { return tint * float4(normal, 1.0); }
+        };
+        """ + "\n\n"
+        + InterfaceSurfaceBlockAndEntry;
+
+    /// <summary>
+    /// A <c>dyn interface</c> with a resource-carrying implementation. Pins that
+    /// <c>dyn</c> makes Slang refuse the opaque member at load, <c>E33080</c>
+    /// (#255).
+    /// </summary>
+    public const string DynInterfaceResourceModule =
+        "dyn " + ResourceSurfaceInterface + "\n\n"
+        + ResourceGlossy + "\n\n"
+        + InterfaceSurfaceBlockAndEntry;
+
+    /// <summary>
+    /// The concrete alternative to an interface-typed block: three bindings that
+    /// reflection and the emitted SPIR-V agree on (#255).
+    /// </summary>
+    public const string ConcreteGlossyBlockModule =
+        ResourceSurfaceInterface + "\n\n"
+        + ResourceGlossy + "\n\n"
+        + "ParameterBlock<Glossy> gSurface;\n\n"
+        + SurfaceFragmentEntry;
+
+    /// <summary>
+    /// <see cref="ConcreteGlossyBlockModule"/> with three textures: five
+    /// bindings (#255).
+    /// </summary>
+    public const string ConcreteLayeredBlockModule =
+        ResourceSurfaceInterface + "\n\n"
+        + ResourceLayered + "\n\n"
+        + "ParameterBlock<Layered> gSurface;\n\n"
+        + SurfaceFragmentEntry;
+
+    /// <summary>
+    /// Link-time alternative, module 1 of 3: the interface the other two share
+    /// (#255).
+    /// </summary>
+    public const string LinkTimeContractModule = """
+        module surfaceContract;
+
+        public interface ISurface { float4 shade(float3 normal, float2 uv); };
+        """;
+
+    /// <summary>
+    /// Link-time alternative, module 2 of 3: the shader, written against a type
+    /// it does not define (#255).
+    /// </summary>
+    public const string LinkTimeConsumerModule =
+        """
+        module surfaceConsumer;
+
+        import surfaceContract;
+
+        extern struct Surface : ISurface;
+        """ + "\n\n"
+        + "ParameterBlock<Surface> gSurface;\n\n"
+        + SurfaceFragmentEntry;
+
+    /// <summary>
+    /// Link-time alternative, module 3 of 3: a resource-carrying implementation
+    /// exported as the consumer's <c>Surface</c> (#255).
+    /// </summary>
+    public const string LinkTimeImplementationModule = """
+        module surfaceImplementation;
+
+        import surfaceContract;
+
+        public struct Glossy : ISurface
+        {
+            public float4 tint;
+            public Texture2D albedo;
+            public SamplerState samp;
+            public float4 shade(float3 normal, float2 uv) { return tint * albedo.Sample(samp, uv) * float4(normal, 1.0); }
+        };
+
+        export public struct Surface : ISurface = Glossy;
+        """;
+
+    /// <summary>
+    /// A plain-data implementation larger than 16 bytes behind an interface that
+    /// declares <c>[anyValueSize(48)]</c>. Pins that, for this shape, the
+    /// reflected block size is the emitted one (#255). The equality does not hold
+    /// for every <c>N</c> and placement.
+    /// </summary>
+    public const string SizedPayloadSurfaceModule =
+        "[anyValueSize(48)]\n"
+        + ResourceSurfaceInterface + "\n\n"
+        + """
+        struct Wide : ISurface
+        {
+            float4 tint;
+            float4 a;
+            float4 b;
+            float4 shade(float3 normal, float2 uv) { return tint * a * b; }
+        };
+        """ + "\n\n"
+        + InterfaceSurfaceBlockAndEntry;
+
+    // ---- Interface values in buffers (issue #255, design spec E11 / E12) ----
+
+    /// <summary>
+    /// A fragment shader reading one interface value through the buffer shape
+    /// <paramref name="shape"/> names, with one implementation, <c>Impl</c>: one
+    /// <c>float</c>, or three <c>float4</c>s when <paramref name="wide"/>.
+    /// <paramref name="anyValueSize"/> is the interface's
+    /// <c>[anyValueSize]</c>, or <see langword="null"/> for none. Pins which
+    /// layouts reflection reports and which it refuses (#255).
+    /// </summary>
+    public static string ExistentialSurface(int? anyValueSize, bool wide, string shape)
+    {
+        string attribute = anyValueSize is int n ? $"[anyValueSize({n})]\n" : string.Empty;
+        string impl = wide
+            ? "struct Impl : ISurface { float4 a; float4 b; float4 c; float4 shade() { return a * b * c; } };\n"
+            : "struct Impl : ISurface { float a; float4 shade() { return float4(a); } };\n";
+        (string declarations, string body, bool position) = shape switch
+        {
+            "Block" => (
+                "ParameterBlock<ISurface> gSurface;",
+                "gSurface.shade()",
+                false),
+            "TrailingInt" => (
+                "struct Params { float4 before; ISurface surface; int after; }; ConstantBuffer<Params> gParams;",
+                "gParams.before * gParams.surface.shade() * float(gParams.after)",
+                false),
+            "LeadFloat" => (
+                "struct Params { float before; ISurface surface; float after; }; ParameterBlock<Params> gParams;",
+                "gParams.surface.shade() * gParams.before * gParams.after",
+                false),
+            "Array" => (
+                "struct Params { ISurface surfaces[2]; float4 after; }; ParameterBlock<Params> gParams;",
+                "gParams.surfaces[uint(p.x) & 1].shade() * gParams.after",
+                true),
+            "Structured" => (
+                "StructuredBuffer<ISurface> gSurfaces;",
+                "gSurfaces[uint(p.x)].shade()",
+                true),
+            "StructuredFloat2" => (
+                "struct Params { ISurface s; float2 b; }; StructuredBuffer<Params> gItems;",
+                "gItems[uint(p.x)].s.shade() * gItems[uint(p.x)].b.x",
+                true),
+            "StructuredInt" => (
+                "struct Params { ISurface surface; int after; }; StructuredBuffer<Params> gItems;",
+                "gItems[uint(p.x)].surface.shade() * float(gItems[uint(p.x)].after)",
+                true),
+            "StructuredLead" => (
+                "struct Params { float2 x; ISurface s; float after; }; StructuredBuffer<Params> gItems;",
+                "gItems[uint(p.x)].s.shade() * gItems[uint(p.x)].x.x * gItems[uint(p.x)].after",
+                true),
+            _ => throw new ArgumentOutOfRangeException(nameof(shape), shape, "Not a fixture shape."),
+        };
+
+        return attribute
+            + "interface ISurface { float4 shade(); };\n"
+            + impl
+            + declarations + "\n"
+            + "[shader(\"fragment\")] float4 fragmentMain(" + (position ? "float4 p : SV_Position" : string.Empty)
+            + ") : SV_Target { return " + body + "; }\n";
+    }
+
+    /// <summary>
+    /// A generic struct specialized over an interface. Pins that reflection
+    /// treats it like a plain struct (#255).
+    /// </summary>
+    public const string ExistentialGenericWrapper = """
+        [anyValueSize(48)]
+        interface ISurface { float4 shade(); };
+        struct Impl : ISurface { float4 a; float4 shade() { return a; } };
+        struct Wrap<T> { T value; int after; };
+        ConstantBuffer<Wrap<ISurface>> gParams;
+        [shader("fragment")] float4 fragmentMain() : SV_Target { return gParams.value.shade() * float(gParams.after); }
+        """;
+
+    /// <summary>
+    /// <c>[anyValueSize]</c> on a base interface only. Pins that it does not
+    /// size a value typed by the derived one (#255).
+    /// </summary>
+    public const string ExistentialInheritedSize = """
+        [anyValueSize(48)] interface IBase { float4 base_(); };
+        interface ISurface : IBase { float4 shade(); };
+        struct Impl : ISurface
+        {
+            float4 a; float4 b; float4 c;
+            float4 base_() { return a; }
+            float4 shade() { return a * b * c; }
+        };
+        ParameterBlock<ISurface> gSurface;
+        [shader("fragment")] float4 fragmentMain() : SV_Target { return gSurface.shade(); }
+        """;
+
+    /// <summary>
+    /// Two interface values in one buffer, only the first of them sized. Pins
+    /// that each interface needs its own <c>[anyValueSize]</c> (#255).
+    /// </summary>
+    public const string ExistentialTwoInterfaces = """
+        [anyValueSize(48)]
+        interface ISurface { float4 shade(); };
+        interface IOther { float4 other(); };
+        struct Impl : ISurface { float4 a; float4 shade() { return a; } };
+        struct Oth : IOther { float4 a; float4 b; float4 c; float4 other() { return a * b * c; } };
+        struct Params { ISurface surface; IOther second; int after; };
+        ConstantBuffer<Params> gParams;
+        [shader("fragment")] float4 fragmentMain() : SV_Target { return gParams.surface.shade() * gParams.second.other() * float(gParams.after); }
+        """;
+
+    // ---- Generation, the copy check and disagreeing stages (issue #255) ----
+
+    private const string InterfaceItem = """
+        [anyValueSize(16)] interface IShade { float4 shade(); }
+        struct Plain : IShade { float value; float4 shade() { return float4(value); } }
+        struct Item { IShade shading; float4 tint; }
+        """;
+
+    private const string InterfaceItemComputeEntry = """
+        RWStructuredBuffer<float4> gOutput;
+        [shader("compute")] [numthreads(1, 1, 1)]
+        void computeMain(uint3 id : SV_DispatchThreadID)
+        """;
+
+    /// <summary>
+    /// Reads an interface-typed field from an <c>RWStructuredBuffer</c> element.
+    /// Pins the invalid <c>OpCopyLogical</c> this package refuses (#255).
+    /// </summary>
+    public const string ReadWriteInterfaceFieldRead =
+        InterfaceItem + "\nRWStructuredBuffer<Item> gItems;\n" + InterfaceItemComputeEntry
+        + " { gOutput[id.x] = gItems[id.x].shading.shade(); }\n";
+
+    /// <summary>
+    /// <see cref="ReadWriteInterfaceFieldRead"/> through a
+    /// <c>RasterizerOrderedStructuredBuffer</c>, in a fragment shader (#255).
+    /// </summary>
+    public const string RasterizerOrderedInterfaceFieldRead =
+        InterfaceItem + "\n" + """
+        RasterizerOrderedStructuredBuffer<Item> gItems;
+        [shader("fragment")] float4 fragmentMain(float4 p : SV_Position) : SV_Target { return gItems[uint(p.x)].shading.shade(); }
+        """;
+
+    /// <summary>
+    /// The same field read from a read-only <c>StructuredBuffer</c>, which emits
+    /// a valid module (#255).
+    /// </summary>
+    public const string ReadOnlyInterfaceFieldRead =
+        InterfaceItem + "\nStructuredBuffer<Item> gItems;\n" + InterfaceItemComputeEntry
+        + " { gOutput[id.x] = gItems[id.x].shading.shade(); }\n";
+
+    /// <summary>
+    /// An <c>RWStructuredBuffer</c> whose interface field is never read (#255).
+    /// </summary>
+    public const string ReadWriteOtherMemberRead =
+        InterfaceItem + "\nRWStructuredBuffer<Item> gItems;\n" + InterfaceItemComputeEntry
+        + " { gOutput[id.x] = gItems[id.x].tint; }\n";
+
+    /// <summary>
+    /// An <c>RWStructuredBuffer</c> of the interface type itself, which emits a
+    /// valid module (#255).
+    /// </summary>
+    public const string ReadWriteInterfaceElementRead =
+        InterfaceItem + "\nRWStructuredBuffer<IShade> gItems;\n" + InterfaceItemComputeEntry
+        + " { gOutput[id.x] = gItems[id.x].shade(); }\n";
+
+    /// <summary>
+    /// Four entry points over one unsized interface-typed block, one of which
+    /// also assigns a larger, unconformed type to the interface. Pins that Slang
+    /// sizes the block per code generation, and that the package refuses the
+    /// entry points that then disagree (#255, design spec E11 / E19).
+    /// </summary>
+    public const string DisagreeingStages = """
+        interface ISurface { float4 shade(); };
+        struct Small : ISurface { float a; float4 shade() { return float4(a); } };
+        struct Huge : ISurface { float4x4 m; float4x4 n; float4 shade() { return mul(m, n[0]); } };
+        struct Params { ISurface surface; float4 after; };
+        ParameterBlock<Params> gParams;
+        [shader("fragment")] float4 plainFs() : SV_Target { return gParams.surface.shade() * gParams.after; }
+        [shader("fragment")] float4 constructsFs(float4 p : SV_Position) : SV_Target
+        {
+            ISurface s = gParams.surface;
+            if (p.x > 0.5) { Huge h; h.m = float4x4(p, p, p, p); h.n = h.m; s = h; }
+            return s.shade() * gParams.after;
+        }
+        [shader("vertex")] float4 untouchedVs(float3 p : POSITION) : SV_Position { return float4(p, 1.0); }
+        [shader("fragment")] float4 onlyAfterFs() : SV_Target { return gParams.after; }
+        """;
+
+    /// <summary>
+    /// <see cref="DisagreeingStages"/> with a block of descriptor handles
+    /// declared first and sampled by <c>onlyAfterFs</c>. Pins that the bindless
+    /// heap is reported while <c>Spirv</c> refuses entry points (#255).
+    /// </summary>
+    public static string DisagreeingStagesWithHandles { get; } =
+        "struct Handles { Texture2D.Handle t; SamplerState.Handle s; }; ParameterBlock<Handles> gH;\n"
+        + DisagreeingStages.Replace(
+            "float4 onlyAfterFs() : SV_Target { return gParams.after; }",
+            "float4 onlyAfterFs() : SV_Target { return gParams.after + gH.t.Sample(gH.s, float2(0.5)); }",
+            StringComparison.Ordinal);
+
+    /// <summary>
+    /// A vertex entry point that generates and a fragment entry point that
+    /// cannot. Pins that one failure leaves the others usable (#255).
+    /// </summary>
+    public const string OneEntryPointCannotGenerate = """
+        interface ISurface { float4 shade(); };
+        struct Glossy : ISurface { Texture2D t; float4 shade() { return t.Load(int3(0)); } };
+        ParameterBlock<ISurface> gSurface;
+        [shader("vertex")] float4 vertexMain(float3 p : POSITION) : SV_Position { return float4(p, 1.0); }
+        [shader("fragment")] float4 fragmentMain() : SV_Target { return gSurface.shade(); }
+        """;
+
+    // ---- Interface values whose emitted size depends on the entry point
+    // (issue #255, design spec E11, E16 and E23) ----
+
+    /// <summary>
+    /// An interface with no <c>[anyValueSize]</c>, a small implementation and a
+    /// large one. Slang sizes a value of it per code generation, from the types
+    /// that reach it, so an entry point that constructs a <c>Huge</c> lays a
+    /// block out differently from one that only conforms <c>Small</c>. Pins both
+    /// the stage comparison and the nested-struct copy refusal (#255). It starts
+    /// with the interface, so that an attribute put in front of a source built
+    /// from it lands there.
+    /// </summary>
+    public const string SizedByUseInterface =
+        "interface ISurface { float4 shade(); };\n"
+        + "struct Small : ISurface { float a; float4 shade() { return float4(a); } };\n"
+        + "struct Huge : ISurface { float4x4 m; float4x4 n; float4 shade() { return mul(m, n[0]); } };\n";
+
+    /// <summary>A block element holding a value of that interface (#255).</summary>
+    public const string SizedByUseParams = "struct Params { ISurface surface; float4 after; };\n";
+
+    /// <summary>
+    /// Reads an interface value into a local and reassigns it. Pins which
+    /// placements of the value give an invalid copy: a struct nested inside a
+    /// constant buffer or parameter block does, a field of the block's element or
+    /// of a structured buffer's nested struct does not (#255).
+    /// </summary>
+    public static string ReassignedInterfaceRead(string types, string declaration, string surface)
+        => SizedByUseInterface + SizedByUseParams + types + "\n" + declaration + "\n"
+            + "[shader(\"fragment\")] float4 fragmentMain(float4 p : SV_Position) : SV_Target\n"
+            + "{ ISurface s = " + surface + "; if (p.x > 0.5) { Huge h; h.m = float4x4(p, p, p, p); h.n = h.m; s = h; } return s.shade(); }\n";
+
+    // ---- Entry-point uniform parameters (issue #255, design spec E18) ----
+
+    // Each is completed by the entry point's further parameters, ")", and its
+    // semantic and body.
+    private const string FragmentHead = "[shader(\"fragment\")] float4 fragmentMain(float2 uv : TEXCOORD0";
+
+    private const string VertexHead = "[shader(\"vertex\")] float4 vertexMain(float3 p : POSITION";
+
+    /// <summary>An entry-point texture beside globals and a block (#255).</summary>
+    public const string EntryTextureBesideGlobals =
+        "Texture2D gTex; SamplerState gSamp; struct B { float4 v; Texture2D t; }; ParameterBlock<B> gB;\n"
+        + FragmentHead
+        + ", uniform Texture2D tex) : SV_Target { return gTex.Sample(gSamp, uv) + tex.Sample(gSamp, uv) + gB.t.Sample(gSamp, uv) * gB.v; }";
+
+    /// <summary>
+    /// An entry-point <c>ParameterBlock</c>. Pins that Slang shifts the slots
+    /// inside it by the entry scope's own offset (#255).
+    /// </summary>
+    public const string EntryParameterBlock =
+        "Texture2D g0; Texture2D g1; Texture2D g2; SamplerState gSamp; struct M { float4 v; Texture2D t; Texture2D t2; };\n"
+        + FragmentHead
+        + ", uniform Texture2D a, uniform ParameterBlock<M> block) : SV_Target { return g0.Sample(gSamp, uv) + g1.Sample(gSamp, uv) + g2.Sample(gSamp, uv) + a.Sample(gSamp, uv) + block.t.Sample(gSamp, uv) + block.t2.Sample(gSamp, uv) * block.v; }";
+
+    /// <summary>
+    /// A block nested in an entry-point block: the slot shift applies at every
+    /// depth (#255).
+    /// </summary>
+    public const string EntryNestedParameterBlock =
+        "Texture2D g0; Texture2D g1; SamplerState gSamp; struct In { float4 v; Texture2D t; }; struct Out { float4 w; ParameterBlock<In> inner; Texture2D u; };\n"
+        + FragmentHead
+        + ", uniform Texture2D a, uniform ParameterBlock<Out> block) : SV_Target { return g0.Sample(gSamp, uv) + g1.Sample(gSamp, uv) + a.Sample(gSamp, uv) + block.u.Sample(gSamp, uv) * block.w + block.inner.t.Sample(gSamp, uv) * block.inner.v; }";
+
+    /// <summary>
+    /// An explicit set on an entry-point <c>ConstantBuffer&lt;T&gt;</c>, which
+    /// needs the space correction of #180 as a global one does (#255).
+    /// </summary>
+    public const string EntryExplicitSetConstantBuffer =
+        "struct Extra { float4 v; float t; }; Texture2D g0; Texture2D g1; SamplerState gSamp;\n"
+        + FragmentHead
+        + ", [[vk::binding(1, 3)]] uniform ConstantBuffer<Extra> cb, uniform Texture2D other) : SV_Target { return g0.Sample(gSamp, uv) + g1.Sample(gSamp, uv) + other.Sample(gSamp, uv) + cb.v * cb.t; }";
+
+    /// <summary>
+    /// A resource parameter on each of two entry points: each binding carries its
+    /// own entry point's stage (#255).
+    /// </summary>
+    public const string EntryResourcesInTwoStages =
+        "Texture2D g0; Texture2D g1;\n"
+        + VertexHead
+        + ", [[vk::binding(0, 1)]] uniform Texture2D a) : SV_Position { return a.Load(int3(0)) + g0.Load(int3(0)) + float4(p, 1.0); }\n"
+        + FragmentHead
+        + ", uniform Texture2D b) : SV_Target { return b.Load(int3(0)) + g1.Load(int3(0)); }";
+
+    /// <summary>
+    /// A compute entry point mixing resource parameters and ordinary data, which
+    /// becomes its push-constant block (#255).
+    /// </summary>
+    public const string EntryComputeResourcesAndData =
+        "Texture2D g0; Texture2D g1; SamplerState gSamp; RWStructuredBuffer<float4> gOut;\n"
+        + "[shader(\"compute\")] [numthreads(1, 1, 1)] void computeMain(uint3 id : SV_DispatchThreadID, uniform StructuredBuffer<float4> a, uniform float k, uniform RWTexture2D<float4> t)\n"
+        + "{ float4 v = a[id.x] * k + g0.SampleLevel(gSamp, float2(0), 0) + g1.SampleLevel(gSamp, float2(0), 0); gOut[id.x] = v; t[id.xy] = v; }";
+
+    /// <summary>Ordinary data only: one push-constant block (#255).</summary>
+    public const string EntryPushData =
+        FragmentHead
+        + ", uniform float a, uniform float4 b, uniform float2 c, uniform int d) : SV_Target { return b * a + float4(c, 0.0, 0.0) + float(d); }";
+
+    /// <summary>Entry data on two entry points: two blocks at byte 0 (#255).</summary>
+    public const string EntryPushDataInTwoStages =
+        VertexHead
+        + ", uniform float4 offset) : SV_Position { return float4(p, 1.0) + offset; }\n"
+        + FragmentHead
+        + ", uniform float2 scale, uniform float4 tint) : SV_Target { return tint * scale.x; }";
+
+    /// <summary>The same parameter name on two entry points (#255).</summary>
+    public const string EntryPushDataSameName =
+        VertexHead
+        + ", uniform float4 tint) : SV_Position { return float4(p, 1.0) + tint; }\n"
+        + FragmentHead
+        + ", uniform float4 tint) : SV_Target { return tint; }";
+
+    /// <summary>
+    /// A global push-constant block read by the vertex stage, beside fragment
+    /// entry data (#255).
+    /// </summary>
+    public const string EntryPushDataBesideGlobalBlock =
+        "struct Push { float4 g; }; [[vk::push_constant]] ConstantBuffer<Push> gPush;\n"
+        + VertexHead
+        + ") : SV_Position { return float4(p, 1.0) + gPush.g; }\n"
+        + FragmentHead
+        + ", uniform float4 tint) : SV_Target { return tint; }";
+
+    /// <summary>
+    /// A fragment entry point whose <c>uniform</c> data holds a value of an
+    /// interface annotated <c>[anyValueSize]</c> (#255).
+    /// </summary>
+    public static string EntryInterfacePushData(int anyValueSize, string parameters, string expression)
+        => $"[anyValueSize({anyValueSize})]\n"
+            + "interface ISurface { float4 shade(); };\n"
+            + "struct Impl : ISurface { float a; float4 shade() { return float4(a); } };\n"
+            + FragmentHead + ", " + parameters + ") : SV_Target { return " + expression + "; }";
+
+    // ---- The bindless heap (issue #255, design spec E13) ----
+
+    /// <summary>
+    /// A compute shader over a <c>ParameterBlock</c> with the given members, used
+    /// to put descriptor handles of chosen kinds in the heap (#255).
+    /// </summary>
+    public static string HeapCompute(string fields, string body)
+        => "struct Extra { float4 v; }; struct Handles { " + fields + " }; ParameterBlock<Handles> gH; "
+            + "RWStructuredBuffer<float4> gOut; "
+            + "[shader(\"compute\")] [numthreads(1,1,1)] void computeMain(uint3 id : SV_DispatchThreadID) { " + body + " }";
+
+    /// <summary>A texture and a sampler handle: heap bindings 2 and 0.</summary>
+    public const string HeapTextureFields = "Texture2D.Handle tex; SamplerState.Handle samp;";
+
+    /// <summary>Samples through <see cref="HeapTextureFields"/>.</summary>
+    public const string HeapTextureBody = "gOut[0] += gH.tex.SampleLevel(gH.samp, float2(0.5), 0);";
+
+    private const string HeapHandlePair = "struct Handles { Texture2D.Handle t; SamplerState.Handle s; }; ";
+
+    /// <summary>
+    /// Handles in a push-constant block, in a program with no descriptor set
+    /// (#255).
+    /// </summary>
+    public const string HeapBesidePushConstantsOnly =
+        "struct Push { Texture2D.Handle t; SamplerState.Handle s; }; [[vk::push_constant]] ConstantBuffer<Push> gPush;\n"
+        + FragmentHead + ") : SV_Target { return gPush.t.Sample(gPush.s, uv); }";
+
+    /// <summary>Handles beside a block and an explicit set 5 (#255).</summary>
+    public const string HeapBesideExplicitSet =
+        HeapHandlePair + "ParameterBlock<Handles> gH; [[vk::binding(2, 5)]] Texture2D gX;\n"
+        + FragmentHead + ") : SV_Target { return gH.t.Sample(gH.s, uv) + gX.Load(int3(0)); }";
+
+    /// <summary>Handles beside two further blocks, one of them unread (#255).</summary>
+    public const string HeapBesideThreeBlocks =
+        HeapHandlePair + "ParameterBlock<Handles> gH; struct M { float4 v; }; ParameterBlock<M> gA; ParameterBlock<M> gUnread;\n"
+        + FragmentHead + ") : SV_Target { return gH.t.Sample(gH.s, uv) + gA.v; }";
+
+    /// <summary>Two stages of which only the fragment one samples (#255).</summary>
+    public const string HeapSampledInOneStage =
+        HeapHandlePair + "ParameterBlock<Handles> gH;\n"
+        + VertexHead + ") : SV_Position { return float4(p, 1.0); }\n"
+        + FragmentHead + ") : SV_Target { return gH.t.Sample(gH.s, uv); }";
+
+    /// <summary>
+    /// Handles constructed from raw bits, with no handle type in any declared
+    /// layout. The module still declares the heap (#255).
+    /// </summary>
+    public const string HeapHandleFromBits = """
+        uniform uint2 gBits;
+        uniform uint2 gSampBits;
+        RWStructuredBuffer<float4> gOut;
+        [shader("compute")] [numthreads(1,1,1)] void computeMain(uint3 id : SV_DispatchThreadID)
+        {
+            DescriptorHandle<Texture2D> t = DescriptorHandle<Texture2D>(gBits);
+            DescriptorHandle<SamplerState> s = DescriptorHandle<SamplerState>(gSampBits);
+            gOut[0] = t.SampleLevel(s, float2(0.5), 0);
+        }
+        """;
+
+    /// <summary>
+    /// A resource-carrying implementation that holds handles, behind a sized
+    /// interface: the layout is reported and the heap holds what it samples
+    /// (#255).
+    /// </summary>
+    public const string HandleSurfaceModule = """
+        [anyValueSize(32)] interface ISurface { float4 shade(float3 normal, float2 uv); };
+        struct Handled : ISurface
+        {
+            float4 tint;
+            Texture2D.Handle albedo;
+            SamplerState.Handle samp;
+            float4 shade(float3 normal, float2 uv) { return tint * albedo.Sample(samp, uv) * float4(normal, 1.0); }
+        };
+        ParameterBlock<ISurface> gSurface;
+        [shader("fragment")] float4 fragmentMain(float3 normal : NORMAL, float2 uv : TEXCOORD0) : SV_Target { return gSurface.shade(normal, uv); }
+        """;
+
+    /// <summary>
+    /// Entry-point blocks, a texture and handles together: the heap takes a set
+    /// none of them uses (#255).
+    /// </summary>
+    public const string HeapBesideEntryPointResources =
+        "struct M { float4 v; Texture2D t; }; SamplerState gSamp;\n"
+        + FragmentHead
+        + ", uniform ParameterBlock<M> a, uniform ParameterBlock<M> b, uniform Texture2D plain, uniform Texture2D.Handle h, uniform SamplerState.Handle s) : SV_Target { return h.Sample(s, uv) + a.t.Load(int3(0)) + b.v + plain.Load(int3(0)); }";
 }

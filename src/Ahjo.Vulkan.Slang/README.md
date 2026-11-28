@@ -102,6 +102,65 @@ Note that `loadModuleFromSourceString` signals failure by returning `null`
 rather than by a result code, so a result-code-only check would sail past a
 broken compile. This wrapper checks both.
 
+### Generated modules this package refuses
+
+On `v2026.22`, Slang reports success for some output that is invalid, or that
+disagrees between entry points. `SlangProgram.Spirv` runs three checks and throws
+`SlangCompilationException` when one fails. **They are three checks, not SPIR-V
+validation:** each recognises one measured defect.
+
+| Refused | Known cause | What to do instead |
+|---|---|---|
+| a module with an `OpBitcast` that yields an opaque type or a logical pointer | the only type conformance in the program names an implementation that holds a texture, sampler, buffer or acceleration structure | see [Resource-carrying implementations](#resource-carrying-implementations) |
+| a module with an `OpCopyLogical` between types that do not logically match | an interface-typed field read from an element of an `RWStructuredBuffer` or `RasterizerOrderedStructuredBuffer` | use a `StructuredBuffer`, or a read/write buffer of the interface type itself |
+| the same refusal | an interface-typed field in a struct nested inside a `ConstantBuffer` or `ParameterBlock`, with or without `[anyValueSize(N)]` | declare the field directly in the block's element type, or read it from a `StructuredBuffer` |
+| two entry points that lay out one block differently | an interface value in a buffer whose interface declares no `[anyValueSize(N)]`: each entry point sizes the value from the types that reach it | declare `[anyValueSize(N)]` — see [Interface values in buffers](#interface-values-in-buffers) |
+
+**What the third check compares.** Only a block that holds an interface value, at
+a `(set, binding)` where the program declares exactly one thing. Every member
+that two modules both have must have the same offset and array stride. Every
+entry point in a disagreeing pair is refused, with empty `Diagnostics`; the
+others are still handed out. Not compared, so such a program is handed out:
+
+- blocks reached through a [descriptor handle](#descriptor-handles-the-bindless-heap);
+- a slot that two declarations share;
+- blocks that hold no interface value;
+- programs whose layout the reflection walk cannot describe;
+- blocks that differ only in their extent;
+- push-constant blocks, and memory reached through a pointer;
+- **separately linked programs**: two programs that share a buffer are never
+  compared with each other.
+
+**The first `Spirv` call generates every entry point**, whichever one you ask
+for. Modules and failures are cached, so a repeated call returns the same span or
+throws the same exception. An entry point that cannot generate does not stop the
+others being handed out. A crash or a hang inside Slang's code generation is
+different: one in any entry point is reached by a call for another. Three shapes
+are known to do that: a zero-argument `abort()` crashes
+([shader-slang/slang#13166](https://github.com/shader-slang/slang/issues/13166)),
+an entry-point `uniform` array of an interface type segfaults, and a program that
+writes an interface field through a pointer never returns on linux-x64.
+
+**Known to produce invalid SPIR-V that is handed out**, on `v2026.22`:
+
+- a block holding an interface field, copied from a `ParameterBlock` into a local
+  and then modified — likely to turn up in material code;
+- a `groupshared` struct with an interface field;
+- an interface field written through a pointer (win-x64; this is the shape that
+  hangs on linux-x64);
+- a resource-carrying implementation read from an interface field of an
+  `RWStructuredBuffer`;
+- not related to interfaces: a write through a pointer to a concrete struct,
+  which `spirv-val --target-env vulkan1.2` rejects on a layout rule.
+
+While debugging, set the environment variable `SLANG_RUN_SPIRV_VALIDATION=1` to
+have Slang validate its own output, or run `spirv-val` over the words. Whether
+this package should validate what it hands out is
+[#284](https://github.com/pekkah/Ahjo-Vulkan/issues/284).
+
+`SlangStageAttribution.PerEntryPointUsage` reflection generates code too, and
+applies none of these checks, because it returns no code.
+
 ## Composing a program from several modules
 
 A material system's shader is not one file. Load each module under its own name
@@ -204,9 +263,103 @@ There is deliberately **no `Specialize` method**. `IComponentType::specialize`
 on a component whose global scope holds an interface-typed `ParameterBlock`
 segfaults inside Slang's own type-legalization pass: `specialize` and `link`
 both return success and the crash lands in the subsequent code-generation call.
-Reproduced 3/3 on `v2026.14.1`. `AddTypeConformance` is the route that works for
-that shape, and an API whose failure mode is a process crash cannot ship behind
-a `try`.
+Reproduced 3/3 on `v2026.14.1`. On `v2026.22`, `AddTypeConformance` is the route
+that works for that shape when the implementations hold plain data (see
+[Resource-carrying implementations](#resource-carrying-implementations)), and an
+API whose failure mode is a process crash cannot ship behind a `try`.
+
+#### Resource-carrying implementations
+
+**An implementation that holds a resource — a texture, a sampler, a buffer or an
+acceleration structure — is not supported behind an interface-typed value.**
+Measured on `v2026.22`, what refuses it depends on what is conformed:
+
+| Conformances | What happens |
+|---|---|
+| one, to the resource-carrying type | `Link()` succeeds and reflection answers; `Spirv(...)` throws `SlangCompilationException`. Slang reports success here and generates an invalid module (an `OpBitcast` to an opaque type or a logical pointer), so this refusal is the package's own |
+| two or more, any of which holds a resource | `Spirv(...)` throws with Slang's `error[E41014]: type cannot be packed for dynamic dispatch` |
+
+Some field kinds are diagnosed by Slang even with one conformance (`E41014`,
+`E56004` or `E99997`). Resource fields that the shader never reads can be removed
+by the optimizer, in which case the single-conformance module is valid and is
+returned.
+
+**Use the concrete type** when the shader has one implementation:
+`ParameterBlock<Glossy> gSurface;`. Each resource is then an ordinary binding.
+
+**Or select the type at link time.** The shader is written against a type it does
+not define, and the module you compose supplies it:
+
+```slang
+// surfaceContract.slang
+module surfaceContract;
+
+public interface ISurface { float4 shade(float3 normal, float2 uv); };
+
+// surfaceConsumer.slang
+module surfaceConsumer;
+
+import surfaceContract;
+
+extern struct Surface : ISurface;
+ParameterBlock<Surface> gSurface;
+// ... and the entry point that calls gSurface.shade(normal, uv)
+
+// surfaceImplementation.slang
+module surfaceImplementation;
+
+import surfaceContract;
+
+public struct Glossy : ISurface
+{
+    public float4 tint;
+    public Texture2D albedo;
+    public SamplerState samp;
+    public float4 shade(float3 normal, float2 uv) { return tint * albedo.Sample(samp, uv); }
+};
+
+export public struct Surface : ISurface = Glossy;
+```
+
+```csharp
+using var contract       = session.LoadModuleFromSource("surfaceContract", "surfaceContract.slang", contractSource);
+using var consumer       = session.LoadModuleFromSource("surfaceConsumer", "surfaceConsumer.slang", consumerSource);
+using var implementation = session.LoadModuleFromSource("surfaceImplementation", "surfaceImplementation.slang", implementationSource);
+using var fragment       = consumer.DefinedEntryPoint(0);
+
+using var program = session.CreateProgram()
+    .Add(contract)
+    .Add(consumer)
+    .Add(implementation)   // swap this module to swap the type
+    .Add(fragment)
+    .Link();               // no type conformance
+```
+
+**Or keep the implementations plain data** and have them hold `uint` indices into
+global arrays (`Texture2D gTextures[];`). Those arrays reflect as `Unbounded` and
+need `MapBindings(capacity)` — see
+[Bindless arrays](#bindless-arrays-reflection-reports-you-supply-the-capacity).
+
+**Or have them hold descriptor handles** (`Texture2D.Handle`,
+`SamplerState.Handle`). A handle is plain data, so the module is valid; the
+resources then live in a descriptor set that
+[`TryGetBindlessHeap`](#descriptor-handles-the-bindless-heap) reports and
+`Bindings` does not. A handle costs 8 bytes of the interface's
+`[anyValueSize(N)]`.
+
+One placement does not work on `v2026.22` and **is not detected**: a
+resource-carrying implementation reached through an interface-typed field of an
+`RWStructuredBuffer` element produces invalid SPIR-V that `Spirv(...)` hands out.
+
+To find the problem in the shader instead of at `Spirv(...)`, declare the
+interface `dyn interface`: Slang then refuses the opaque member when the module
+loads, with `error[E33080]`. `[anyValueSize(N)]` on the interface does the same.
+While debugging, setting the environment variable
+`SLANG_RUN_SPIRV_VALIDATION=1` makes Slang validate its own output.
+
+Whatever the implementations hold, the buffer behind an interface-typed value
+needs `[anyValueSize(N)]` on the interface before reflection will report its
+layout: see [Interface values in buffers](#interface-values-in-buffers).
 
 ## Reflection-driven layouts
 
@@ -231,6 +384,13 @@ using var pipelineLayout = device.CreatePipelineLayout(new PipelineLayoutDescrip
     PushConstantRanges = reflection.PushConstantRanges.MapPushConstantRanges(),
 });
 ```
+
+`PushConstantRanges` throws `NotSupportedException` for a program with more than
+one push-constant block, or with a push layout reflection cannot report (see
+[What reflection refuses rather than guesses](#what-reflection-refuses-rather-than-guesses)).
+And the sets above do not include the
+[bindless heap](#descriptor-handles-the-bindless-heap) that a program using
+`DescriptorHandle` binds.
 
 The indirection is deliberate. Reflection reports what the shader declared;
 `VkDescriptorType` is one interpretation of that, and a binding Slang reports as
@@ -582,6 +742,133 @@ not stable across versions, and is not something this package parses or
 promises — use the typed surface for anything a program depends on, and this for
 what the typed surface does not cover yet.
 
+### Interface values in buffers
+
+A buffer can hold a value of an interface type: `ParameterBlock<ISurface>`, a
+`StructuredBuffer<ISurface>`, or an `ISurface` field or array in a struct.
+**`TryGetBufferLayout` answers for such a buffer only when all of these hold**,
+and throws `NotSupportedException`, naming the one that failed, otherwise:
+
+1. every such interface declares `[anyValueSize(N)]`, with `N` a multiple of 16
+   and at least 16. The attribute must be on the interface that types the value:
+   one on a base interface does not count;
+2. every member on the path to the value starts at a multiple of 16 within its
+   struct;
+3. every nested struct that holds one has a size that is a multiple of 16;
+4. every array whose element holds one has a stride that is a multiple of 16;
+5. the buffer element's size is a multiple of 8.
+
+`TryGetPushConstantLayout` and `PushConstantRanges` apply the first four to a
+push-constant block. The binding itself is reported either way.
+
+```slang
+[anyValueSize(48)]                       // N: at least the largest implementation
+interface ISurface
+{
+    float4 shade(float3 normal, float2 uv);
+};
+```
+
+An implementation larger than `N` fails with `error[E41019]`.
+
+**Why.** On `v2026.22`, Slang's reflection describes an interface value as
+`16 + N` bytes with an alignment of 1, and applies none of the std140 or std430
+padding the generated SPIR-V does. Without the attribute there is no single size
+to report at all: Slang infers it per entry point from the types that reach it,
+while reflection counts 32 bytes for the value whatever the implementations hold.
+The conditions above were measured against the SPIR-V, not derived from it. They
+are conservative: some layouts they refuse would have been reported correctly.
+
+**Nesting.** On `v2026.22` an interface value in a struct nested inside a
+`ConstantBuffer` or `ParameterBlock` does not work, with or without the
+attribute: code generation fails with `error[E99997]`, or this package
+[refuses the module](#generated-modules-this-package-refuses). A field declared
+directly in the block's element type works, and so does a `StructuredBuffer`.
+
+### Entry-point uniform parameters
+
+`uniform` parameters of an entry point are reflected, in graphics and compute
+stages:
+
+```slang
+[shader("fragment")]
+float4 fragmentMain(float2 uv : TEXCOORD0, uniform Texture2D albedo, uniform float4 tint) : SV_Target
+```
+
+- A resource parameter (`albedo`) is an ordinary binding in `Bindings`, so
+  `SetLayoutSlotCount` counts its set. Its stage is its entry point's, in both
+  [stage-attribution modes](#stage-flags-two-modes-and-one-of-them-compiles). Take
+  its set and slot from reflection.
+- The entry point's ordinary data (`tint`) is a push-constant block at offset 0.
+  Its range and its layout carry the entry point's name, and the range carries
+  that entry point's stage.
+- **A program can report one push-constant block.** Slang starts every block at
+  byte 0, so data on two entry points, or entry-point data beside a global
+  `[[vk::push_constant]]` block, cannot be given different values.
+  `PushConstantRanges` and `TryGetPushConstantLayout` throw
+  `NotSupportedException` for such a program; its bindings are still reported.
+  Put the data in one global block and declare no entry-point `uniform` data.
+
+### Descriptor handles (the bindless heap)
+
+A `DescriptorHandle` (`Texture2D.Handle`, `SamplerState.Handle`,
+`StructuredBuffer<T>.Handle`, …) is an index into a descriptor set Slang chooses.
+That set is **not** in `Bindings`, `DescriptorSetCount` or `SetLayoutSlotCount`.
+Ask for it, and give the pipeline layout
+`max(SetLayoutSlotCount, heap.Set + 1)` set layouts:
+
+```csharp
+SlangReflection reflection = program.Reflection;
+
+_ = reflection.TryGetBindlessHeap(out SlangBindlessHeap? heap);   // null: nothing in a heap
+
+uint slotCount = reflection.SetLayoutSlotCount;
+
+if (heap is not null)
+    slotCount = Math.Max(slotCount, heap.Set + 1);
+
+var layouts = new DescriptorSetLayout[(int)slotCount];
+
+for (uint set = 0; set < slotCount; set++)
+{
+    DescriptorBinding[] bindings =
+        heap is not null && set == heap.Set ? heap.MapBindings(static _ => 1024u)   // your capacity
+        : reflection.TryGetSet(set, out ReadOnlySpan<SlangDescriptorBinding> declared) ? declared.MapBindings()
+        : [];
+
+    layouts[set] = device.CreateDescriptorSetLayout(
+        new DescriptorSetLayoutDescription { Bindings = bindings });
+}
+```
+
+- **It generates every entry point**, because only the SPIR-V says what the heap
+  holds. It throws the `SlangCompilationException` of any entry point that cannot
+  generate, even in a program with no handle. It still answers when `Spirv`
+  refuses entry points for laying out a block differently.
+- **Which binding holds what** (`SlangBindlessHeap.Bindings`, one entry per slot
+  and type): samplers at 0, combined image samplers at 1, and every other
+  descriptor at 2 — sampled and storage images, texel buffers, uniform buffers
+  and storage buffers. Only what a generated module declares appears.
+- **One binding with several types is refused by the mapper.** Slang's default
+  assumes `VK_EXT_mutable_descriptor_type`, which `Ahjo.Vulkan` does not
+  support, so `MapBindings` throws `NotSupportedException` when, for example,
+  both texture handles and structured-buffer handles land on binding 2. Build
+  that set layout yourself, or use handles whose descriptor types do not share a
+  binding. `TryGetBindlessHeap` reports such a heap normally.
+- **Device features.** The module declares `RuntimeDescriptorArray`, so
+  `runtimeDescriptorArray` must be on. Handles to read/write images and
+  read/write texel buffers also declare storage access without a format
+  (`shaderStorageImageReadWithoutFormat` / `…WriteWithoutFormat`, see the
+  `_unknown` note above). The mapper leaves `BindingFlags` at `None` and picks no
+  capacity: the flags, pool and per-type features of
+  [Bindless arrays](#bindless-arrays-reflection-reports-you-supply-the-capacity)
+  apply to the heap too.
+- **Acceleration-structure handles are device addresses**, not descriptors: they
+  are not in the heap. The module converts the handle's bits to the structure and
+  declares `Int64` (`shaderInt64`) for it.
+- `TryGetBindlessHeap` also returns `false` for a session compiled with the
+  `spvDescriptorHeapEXT` capability, which uses no descriptor set.
+
 ### `SV_VertexID` needs `shaderDrawParameters` enabled on the device
 
 **If any vertex entry point takes `SV_VertexID`, enable
@@ -684,7 +971,7 @@ point. The question is only answerable from the compiled artifact, through
 
 | Mode | What `DescriptorBinding.Stages` gets | Cost |
 |---|---|---|
-| `ProgramStageUnion` (default, `program.Reflection`) | the union of the program's entry-point stages | none; cannot throw |
+| `ProgramStageUnion` (default, `program.Reflection`) | the union of the program's entry-point stages | none; generates no code |
 | `PerEntryPointUsage` | only the stages that actually read the binding | one code generation per entry point; can throw `SlangCompilationException` |
 
 A superset of stages is always legal Vulkan, which is why precision is opt-in
@@ -692,7 +979,15 @@ rather than default. Under `PerEntryPointUsage`, a binding no entry point reads
 falls back to the union — usage is reported post-optimization, and
 `stageFlags = 0` is not a descriptor any stage could access.
 
-**Push-constant ranges keep the union in both modes.**
+Two other members generate every entry point as well: `TryGetBindlessHeap` and
+the first `SlangProgram.Spirv` call. The default mode's members that
+[refuse a program](#what-reflection-refuses-rather-than-guesses) can still throw
+`NotSupportedException`.
+
+**What an entry point declares has that entry point's stage**, in both modes: its
+`uniform` resources, and the push-constant block made of its `uniform` data.
+
+**A global push-constant block has the program union in both modes.**
 `isParameterLocationUsed` reports a push constant as unused even for a stage
 whose SPIR-V provably contains a `PushConstant` variable reading it, under every
 parameter category and space swept, so there is no narrowing to be had.
@@ -727,13 +1022,23 @@ Note that the two refusals — a matrix-typed vertex input, and a
 `NotSupportedException` from `MapVertexAttribute` rather than from reflection.
 Reflection reports the matrix; only the mapping to Vulkan has to give up on it.
 
-### Two things reflection refuses rather than guesses
+### What reflection refuses rather than guesses
 
-- **More than one `[[vk::push_constant]]` block.** Two of them compose and link,
-  and reflection reports two push-constant ranges — but the only offset it
-  exposes is a push-constant *buffer index* (0, 1), not the byte offset
-  `VkPushConstantRange.Offset` needs. `NotSupportedException`, naming both
-  blocks.
+- **More than one push-constant block.** Two global `[[vk::push_constant]]`
+  blocks compose and link, and reflection reports two push-constant ranges — but
+  the only offset it exposes is a push-constant *buffer index* (0, 1), not the
+  byte offset `VkPushConstantRange.Offset` needs. Building reflection throws
+  `NotSupportedException`, naming both blocks. A global block beside entry-point
+  `uniform` data, or such data on two entry points, throws it from
+  `PushConstantRanges` and `TryGetPushConstantLayout` instead; the rest of
+  reflection answers.
+- **An interface value in a layout reflection cannot report.**
+  `TryGetBufferLayout`, or both push-constant members for a push-constant block,
+  throw `NotSupportedException` — see
+  [Interface values in buffers](#interface-values-in-buffers).
+- **An entry point whose `uniform` scope has an unmeasured shape**: a constant
+  buffer that is not a push-constant block. No graphics or compute shape probed
+  produces one; building reflection throws `NotSupportedException`.
 - **A matrix-typed vertex input.** It occupies `SizeInLocations` consecutive
   locations and SPIR-V decorates it at the base one, but `MapVertexAttribute`
   returns one `VertexAttributeDescription`. To fill them by hand: in a row-major
@@ -741,7 +1046,7 @@ Reflection reports the matrix; only the mapping to Vulkan has to give up on it.
   column-major session the reverse (both measured). `NotSupportedException`,
   naming the field.
 
-Both are cases where a plausible guess produces a pipeline that builds and then
+Each is a case where a plausible guess produces a pipeline that builds and then
 mis-binds, which is exactly the class of bug reflection exists to remove.
 
 ## Decoding shader-abort messages
@@ -829,6 +1134,12 @@ defaults differ from this package's: to match a default session it needs
 There is also no permutation or variant-cache API, and no `Specialize` — see
 "Specializing an interface-typed `ParameterBlock`" above for why the latter is a
 decision rather than an omission.
+
+- **Resource-carrying implementations behind an interface-typed value** are not
+  supported — see
+  [Resource-carrying implementations](#resource-carrying-implementations) and
+  [Generated modules this package refuses](#generated-modules-this-package-refuses),
+  which also lists invalid output that is not detected.
 
 On the reflection side, three gaps remain, each named with the entry points that
 would close it:
