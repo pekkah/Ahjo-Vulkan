@@ -10,7 +10,7 @@ using Ahjo.Vulkan;
 using Ahjo.Vulkan.Slang;
 
 using var compiler = SlangCompiler.Create();
-using var session  = compiler.CreateSession(default);   // SPIR-V 1.5, direct emission
+using var session  = compiler.CreateSession(default);   // SPIR-V 1.5, Default optimization, Slang 2026, row-major
 
 using var program = session.Compile(new SlangCompileRequest
 {
@@ -28,6 +28,55 @@ for (int i = 0; i < program.EntryPointCount; i++)
 
 `Ahjo.Vulkan` itself takes no dependency on this package, so a consumer shipping
 precompiled SPIR-V never pulls ~31 MB of compiler.
+
+## Session defaults
+
+`default(SlangSessionDescription)`, `new()` and a description that states these
+values explicitly all compile the same way:
+
+| Member | Unset | To change it |
+|---|---|---|
+| `Optimization` | `SlangOptimizationLevel.Default` | `SlangOptimizationLevel.None` for unoptimized output; `High` / `Maximal` for more |
+| `LanguageVersion` | `SlangLanguageStandard.Slang2026` | `SlangLanguageStandard.Legacy` to compile existing shaders as before; `Slang2025` |
+| `MatrixLayout` | row-major in Slang's naming (SPIR-V `ColMajor`) | `SLANG_MATRIX_LAYOUT_COLUMN_MAJOR`, from `Ahjo.Vulkan.Slang.Native` |
+
+Each setter accepts only declared values and throws
+`ArgumentOutOfRangeException` otherwise. `MatrixLayout` applies to matrices with
+no `row_major` / `column_major` qualifier; a qualifier overrides the session.
+
+### Language version
+
+A `#language slang 2018` or `#language slang 2026` line in a module overrides the
+session for that module, in both directions. A `#language` line inside an
+`#include`d file applies to the including module.
+
+From 2025 on, declarations are visible to importers only when they are `public`.
+There are two ways to take the default and migrate a module at a time:
+
+- add `#language slang 2018` to every imported module that is not migrated yet,
+  then remove the line as you add `public` to it; or
+- set `LanguageVersion = SlangLanguageStandard.Legacy` and mark each migrated
+  file `#language slang 2026`.
+
+Add `public` to types before the members and functions that use them: a `public`
+member of a non-public struct (`E30601`) and a `public` function with a
+non-public parameter type (`E30604`) are errors even under legacy.
+
+What 2026 rejects, with the legacy warning that flags it early:
+
+| Construct | Legacy | 2025 | 2026 |
+|---|---|---|---|
+| non-`public` declaration used across modules | ok | `E30600` | `E30600` |
+| struct inherits struct | warns `E30816` | warns | `E30811` |
+| `(a, b)` as a comma expression | warns `E41024` | warns | `E30019` |
+| 4-component vector from `(vector2, scalar)` | warns `E31200` | warns | `E31207` |
+| `volatile` | ok | warns `E31231` | `E31230` |
+| `(Struct)0` | ok | ok | warns `E30087` |
+
+Upstream's guide also says a `module` declaration is required from 2025 and that
+dynamic dispatch needs `dyn` in 2026. Measured on `v2026.22`, neither was
+enforced: a missing `module` declaration and dispatch without `dyn` still
+compiled.
 
 ## Diagnostics are not optional
 
@@ -65,6 +114,9 @@ using var material = session.LoadModuleFromSource("material", "material.slang", 
 
 using var entryPoint = material.FindEntryPoint("fragmentMain", ShaderStages.Fragment);
 ```
+
+Under the default language version, whatever an importer uses must be declared
+`public`, in source-string modules too — see "Session defaults" above.
 
 Two things worth knowing about `FindEntryPoint`:
 
@@ -517,8 +569,11 @@ Four rules the API will otherwise surprise you with:
 the padded footprint (a `float3` is 12 bytes of data in 16), `Alignment` is what
 you check your own struct against, and `MatrixLayout` decides whether a
 `float4x4` is written row- or column-major — the difference between a correct
-transform and a transposed one, with no other symptom. `MatrixStride` is derived
-from the row/column vector's layout, because Slang exposes no getter for it;
+transform and a transposed one, with no other symptom. It comes from the
+member's own qualifier, or else from `SlangSessionDescription.MatrixLayout`.
+`MatrixStride` is the distance between rows or between columns according to
+`MatrixLayout`. Slang exposes no getter for it, so it is derived (from the row
+vector's layout for row-major, from `Size / ColumnCount` for column-major) and
 it is `0` rather than a guess when that derivation yields nothing.
 
 **`ToJson()` is the escape hatch, for diagnostics.** It is Slang's own dump of
@@ -679,11 +734,12 @@ Reflection reports the matrix; only the mapping to Vulkan has to give up on it.
   exposes is a push-constant *buffer index* (0, 1), not the byte offset
   `VkPushConstantRange.Offset` needs. `NotSupportedException`, naming both
   blocks.
-- **A matrix-typed vertex input.** It occupies several consecutive locations and
-  SPIR-V decorates it at the base one, but the per-location component count
-  depends on the session's default matrix layout mode and only column-major has
-  been verified against the emitted SPIR-V. `NotSupportedException`, naming the
-  field.
+- **A matrix-typed vertex input.** It occupies `SizeInLocations` consecutive
+  locations and SPIR-V decorates it at the base one, but `MapVertexAttribute`
+  returns one `VertexAttributeDescription`. To fill them by hand: in a row-major
+  session each of `RowCount` locations carries `ColumnCount` components, in a
+  column-major session the reverse (both measured). `NotSupportedException`,
+  naming the field.
 
 Both are cases where a plausible guess produces a pipeline that builds and then
 mis-binds, which is exactly the class of bug reflection exists to remove.
@@ -766,7 +822,9 @@ Build-time compilation. This repository's samples and tests now compile their
 shaders at build time with the pinned `slangc`, through a repo-internal MSBuild
 step ([#171](https://github.com/pekkah/Ahjo-Vulkan/issues/171)). That step is
 **not** part of this package: consumers who want build-time compilation should
-run `slangc` the same way, or use `SlangCompiler` at run time.
+run `slangc` the same way, or use `SlangCompiler` at run time. `slangc`'s own
+defaults differ from this package's: to match a default session it needs
+`-std 2026` and `-matrix-layout-row-major`.
 
 There is also no permutation or variant-cache API, and no `Specialize` — see
 "Specializing an interface-typed `ParameterBlock`" above for why the latter is a

@@ -1367,8 +1367,42 @@ public sealed class SlangReflectionTests
         Assert.Equal(2u, attributes[2].Location);
     }
 
-    /// <summary>OPEN-6: a matrix vertex input throws rather than guessing.</summary>
-    
+    /// <summary>
+    /// OPEN-6: a matrix vertex input is reflected, and
+    /// <c>MapVertexAttribute</c> refuses it under either matrix layout — it
+    /// occupies several locations and the method returns one description.
+    /// </summary>
+    [Theory]
+    [InlineData(SlangMatrixLayoutMode.SLANG_MATRIX_LAYOUT_ROW_MAJOR)]
+    [InlineData(SlangMatrixLayoutMode.SLANG_MATRIX_LAYOUT_COLUMN_MAJOR)]
+    public void Reflection_MatrixVertexInput_ThrowsNotSupported(SlangMatrixLayoutMode layout)
+    {
+        using var compiler = SlangCompiler.Create();
+        using SlangSession session = compiler.CreateSession(new SlangSessionDescription { MatrixLayout = layout });
+        using SlangProgram program = session.Compile(new SlangCompileRequest
+        {
+            ModuleName = "matrixVertexInput",
+            Source = ShaderFixtures.ReflectionMatrixVertexInput,
+        });
+
+        ReadOnlySpan<SlangVertexAttributeDescription> attributes = program.Reflection.VertexAttributes(0);
+
+        Assert.Equal(2, attributes.Length);
+
+        // Copied out: a span cannot be captured by the lambda below.
+        SlangVertexAttributeDescription instance = attributes[1];
+
+        Assert.Equal("instance", instance.Name);
+        Assert.Equal(SlangTypeKind.SLANG_TYPE_KIND_MATRIX, instance.Kind);
+        Assert.Equal(1u, instance.Location);
+        Assert.Equal(4L, instance.SizeInLocations);
+
+        var ex = Assert.Throws<NotSupportedException>(() => instance.MapVertexAttribute());
+
+        _output.WriteLine(ex.Message);
+
+        Assert.Contains("instance", ex.Message, StringComparison.Ordinal);
+    }
 
     /// <summary>OPEN-5: two push-constant blocks throw rather than guessing an offset.</summary>
     [Fact]

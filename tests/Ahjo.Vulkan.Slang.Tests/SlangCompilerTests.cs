@@ -1,3 +1,5 @@
+using Ahjo.Vulkan.Slang.Native;
+
 using Xunit;
 
 namespace Ahjo.Vulkan.Slang.Tests;
@@ -323,6 +325,184 @@ public sealed class SlangCompilerTests
             $"Optimization had no effect: None emitted {unoptimized} words and Maximal emitted {optimized}. " +
             "That is what an absent slang-glslang (no spirv-opt) looks like — check the shipped set in " +
             "src/Ahjo.Vulkan.Slang.Native/Ahjo.Vulkan.Slang.Native.csproj before touching this assertion.");
+    }
+
+    /// <summary>
+    /// Issue #280: an unset <see cref="SlangSessionDescription.Optimization"/>
+    /// compiles at <see cref="SlangOptimizationLevel.Default"/>, not at
+    /// <see cref="SlangOptimizationLevel.None"/>.
+    /// </summary>
+    [Fact]
+    public void CreateSession_UnsetOptimization_CompilesAtDefault()
+    {
+        using var compiler = SlangCompiler.Create();
+
+        uint[] zeroed = CompileSpirv(compiler, default, "unsetOpt", ShaderFixtures.RedundantVertex);
+        uint[] constructed = CompileSpirv(compiler, new(), "unsetOpt", ShaderFixtures.RedundantVertex);
+        uint[] atDefault = CompileSpirv(
+            compiler,
+            new SlangSessionDescription { Optimization = SlangOptimizationLevel.Default },
+            "unsetOpt",
+            ShaderFixtures.RedundantVertex);
+        uint[] atNone = CompileSpirv(
+            compiler,
+            new SlangSessionDescription { Optimization = SlangOptimizationLevel.None },
+            "unsetOpt",
+            ShaderFixtures.RedundantVertex);
+
+        _output.WriteLine($"unset={zeroed.Length} Default={atDefault.Length} None={atNone.Length} words");
+
+        Assert.True(atDefault.SequenceEqual(zeroed), "default(SlangSessionDescription) did not compile at Default.");
+        Assert.True(atDefault.SequenceEqual(constructed), "new SlangSessionDescription() did not compile at Default.");
+        Assert.False(
+            atNone.SequenceEqual(zeroed),
+            "Default and None emitted the same module: the fixture or spirv-opt no longer separates them.");
+    }
+
+    /// <summary>
+    /// Issue #280: an unset <see cref="SlangSessionDescription.LanguageVersion"/>
+    /// compiles under Slang 2026.
+    /// </summary>
+    [Fact]
+    public void LanguageVersion_Unset_Is2026()
+    {
+        using var compiler = SlangCompiler.Create();
+
+        foreach (SlangSessionDescription description in (SlangSessionDescription[])
+        [
+            default,
+            new SlangSessionDescription { LanguageVersion = SlangLanguageStandard.Slang2026 },
+        ])
+        {
+            var ex = Assert.Throws<SlangCompilationException>(
+                () => CompileSpirv(compiler, description, "inherits", ShaderFixtures.StructInheritance));
+
+            Assert.Contains("E30811", ex.Diagnostics, StringComparison.Ordinal);
+        }
+
+        foreach (SlangLanguageStandard version in (SlangLanguageStandard[])
+        [
+            SlangLanguageStandard.Slang2025,
+            SlangLanguageStandard.Legacy,
+        ])
+        {
+            using SlangSession session = compiler.CreateSession(
+                new SlangSessionDescription { LanguageVersion = version });
+            using SlangProgram program = session.Compile(new SlangCompileRequest
+            {
+                ModuleName = "inherits",
+                Source = ShaderFixtures.StructInheritance,
+            });
+
+            Assert.NotNull(program.Warnings);
+            Assert.Contains("E30816", program.Warnings, StringComparison.Ordinal);
+        }
+    }
+
+    /// <summary>
+    /// A module's <c>#language</c> line wins over the session's language
+    /// version, in both directions.
+    /// </summary>
+    [Fact]
+    public void LanguageDirective_OverridesTheSession()
+    {
+        using var compiler = SlangCompiler.Create();
+
+        uint[] legacyModule = CompileSpirv(
+            compiler,
+            default,
+            "directiveLegacy",
+            "#language slang 2018\n" + ShaderFixtures.StructInheritance);
+
+        Assert.Equal(ShaderFixtures.SpirvMagic, legacyModule[0]);
+
+        var ex = Assert.Throws<SlangCompilationException>(() => CompileSpirv(
+            compiler,
+            new SlangSessionDescription { LanguageVersion = SlangLanguageStandard.Legacy },
+            "directive2026",
+            "#language slang 2026\n" + ShaderFixtures.StructInheritance));
+
+        Assert.Contains("E30811", ex.Diagnostics, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// The migration route: a library marked <c>#language slang 2018</c> is
+    /// importable by a 2026 module without <c>public</c>.
+    /// </summary>
+    [Fact]
+    public void LanguageVersion_LegacyLibrary_IsImportableWithoutPublic()
+    {
+        using var compiler = SlangCompiler.Create();
+        var request = new SlangCompileRequest
+        {
+            ModuleName = "helperCaller",
+            Source = ShaderFixtures.HelperCaller,
+        };
+
+        using (SlangSession session = compiler.CreateSession(default))
+        {
+            using SlangModule library = session.LoadModuleFromSource(
+                "helperLib", "helperLib.slang", ShaderFixtures.HelperWithoutPublic);
+
+            var ex = Assert.Throws<SlangCompilationException>(() => session.Compile(request));
+
+            Assert.Contains("E30600", ex.Diagnostics, StringComparison.Ordinal);
+        }
+
+        using (SlangSession session = compiler.CreateSession(default))
+        {
+            using SlangModule library = session.LoadModuleFromSource(
+                "helperLib", "helperLib.slang", "#language slang 2018\n" + ShaderFixtures.HelperWithoutPublic);
+            using SlangProgram program = session.Compile(request);
+
+            Assert.Equal(ShaderFixtures.SpirvMagic, program.Spirv(0)[0]);
+        }
+    }
+
+    /// <summary>
+    /// An unset <see cref="SlangSessionDescription.MatrixLayout"/> is Slang
+    /// row-major, and column-major changes the emitted module.
+    /// </summary>
+    [Fact]
+    public void MatrixLayout_UnsetIsRowMajor()
+    {
+        using var compiler = SlangCompiler.Create();
+
+        uint[] unset = CompileSpirv(compiler, default, "matrixDefault", ShaderFixtures.MatrixLayouts);
+        uint[] rowMajor = CompileWithLayout(compiler, SlangMatrixLayoutMode.SLANG_MATRIX_LAYOUT_ROW_MAJOR);
+        uint[] unknown = CompileWithLayout(compiler, SlangMatrixLayoutMode.SLANG_MATRIX_LAYOUT_MODE_UNKNOWN);
+        uint[] columnMajor = CompileWithLayout(compiler, SlangMatrixLayoutMode.SLANG_MATRIX_LAYOUT_COLUMN_MAJOR);
+
+        Assert.True(unset.SequenceEqual(rowMajor), "Unset did not compile as row-major.");
+        Assert.True(unset.SequenceEqual(unknown), "MODE_UNKNOWN did not compile as unset.");
+        Assert.False(unset.SequenceEqual(columnMajor), "Column-major emitted the same module as unset.");
+
+        static uint[] CompileWithLayout(SlangCompiler compiler, SlangMatrixLayoutMode layout)
+            => CompileSpirv(
+                compiler,
+                new SlangSessionDescription { MatrixLayout = layout },
+                "matrixDefault",
+                ShaderFixtures.MatrixLayouts);
+    }
+
+    /// <summary>
+    /// Compiles one single-entry-point module in a session of its own and copies
+    /// the words out, so they outlive the program.
+    /// </summary>
+    private static uint[] CompileSpirv(
+        SlangCompiler compiler,
+        in SlangSessionDescription description,
+        string moduleName,
+        string source)
+    {
+        using SlangSession session = compiler.CreateSession(description);
+        using SlangProgram program = session.Compile(new SlangCompileRequest
+        {
+            ModuleName = moduleName,
+            Source = source,
+        });
+
+        return program.Spirv(0).ToArray();
     }
 
     private static int CompileRedundantVertexWordCount(SlangOptimizationLevel level)

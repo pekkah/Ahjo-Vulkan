@@ -32,6 +32,11 @@
     HelloDlaa's `row_major float4x4` + mul(v, m) source convention instead.
     One global flag would silently transpose one of the two languages.
 
+    Language version and layout of .slang items (#280): .slang items get
+    -std $(SlangShaderLanguageVersion); GLSL items do not (it changes their
+    diagnostics). .slang items still get no matrix flag, so unqualified
+    matrices are column-major here and row-major in a default SlangSession.
+
     Two GLSL differences from glslc have no slangc flag and are handled in the
     sources instead (tools/CLAUDE.md): push-constant blocks must say std430
     (Slang's GLSL default is std140), and a local_size_x_id needs an explicit
@@ -50,6 +55,11 @@
          .slang compiled here and one compiled at run time by
          Ahjo.Vulkan.Slang target the same SPIR-V version. -->
     <SlangShaderProfile Condition="'$(SlangShaderProfile)' == ''">spirv_1_5</SlangShaderProfile>
+
+    <!-- Must match the unset value of
+         SlangSessionDescription.LanguageVersion. Applies to .slang items
+         only. -->
+    <SlangShaderLanguageVersion Condition="'$(SlangShaderLanguageVersion)' == ''">2026</SlangShaderLanguageVersion>
 
     <!-- Keep in step with _SlangRid in
          src/Ahjo.Vulkan.Slang.Native/Ahjo.Vulkan.Slang.Native.csproj. -->
@@ -84,6 +94,7 @@
       <_AhjoSlangShader>
         <OutputFile>$(_AhjoSlangShaderDir)%(_AhjoSlangShader.OutputName)</OutputFile>
         <LanguageArgs Condition="'%(_AhjoSlangShader.Language)' == 'GLSL'">-matrix-layout-row-major</LanguageArgs>
+        <LanguageArgs Condition="'%(_AhjoSlangShader.Language)' == 'Slang'">-std $(SlangShaderLanguageVersion)</LanguageArgs>
       </_AhjoSlangShader>
     </ItemGroup>
 
@@ -113,6 +124,7 @@
       <_AhjoSlangStampLine Include="$(SlangShaderProfile)" />
       <_AhjoSlangStampLine Include="-warnings-as-errors all -diagnostic-color never" />
       <_AhjoSlangStampLine Include="glsl:-matrix-layout-row-major" />
+      <_AhjoSlangStampLine Include="slang:-std $(SlangShaderLanguageVersion)" />
     </ItemGroup>
 
     <WriteLinesToFile File="$(_AhjoSlangStamp)"

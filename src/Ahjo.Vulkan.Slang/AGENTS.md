@@ -70,6 +70,18 @@ array.
 Never hand Slang a pointer into a `byte[]` that is neither pinned nor
 null-terminated.
 
+## Session defaults
+
+- **Every `SlangSessionDescription` member's zero value is its default**, so
+  `default`, `new()` and an explicit default compare equal, and the setters
+  refuse undeclared values (`Optimization`, `LanguageVersion`, `MatrixLayout`:
+  Slang substitutes silently for some of them). Store a new member the same way
+  (issues #119, #280).
+- **The language version is a `SessionDesc` compiler option.** The same entry on
+  `TargetDesc` is silently ignored (measured, `v2026.22`).
+- **Unset `MatrixLayout` is Slang row-major** (SPIR-V `ColMajor`) — the opposite
+  of `slangc`'s default and of the build step's `.slang` items.
+
 ## Boundaries
 
 - **Nothing here edits `src/Ahjo.Vulkan/`.** `SlangVulkanMapping` maps *onto* the
@@ -443,9 +455,10 @@ proves nothing.
 Two further constraints, both about refusing rather than guessing: more than one
 `[[vk::push_constant]]` block throws from **reflection** (it exposes a buffer
 *index*, not the byte offset `VkPushConstantRange.Offset` needs), and a
-matrix-typed vertex input throws from **`MapVertexAttribute`** (per-location
-component count depends on the session's matrix layout mode, and only
-column-major was probed). The split is deliberate: reflection can report a
+matrix-typed vertex input throws from **`MapVertexAttribute`** (it returns one
+description and a matrix needs `SizeInLocations` of them; the per-location
+component count follows the matrix layout, measured in both). The split is
+deliberate: reflection can report a
 matrix perfectly well, and only the `VkFormat` mapping has to give up on it. Do
 not replace either throw with a plausible value — both produce a pipeline that
 builds and then mis-binds.

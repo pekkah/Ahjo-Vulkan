@@ -13,7 +13,10 @@ namespace Ahjo.Vulkan.Slang.Tests;
 /// numbers reflection reported.</para>
 /// <para>This is a decoration reader, not a SPIR-V parser: it walks the
 /// instruction stream by word count and picks out the opcodes it needs — the
-/// naming and decoration opcodes, plus, for
+/// naming and decoration opcodes (<c>DescriptorSet</c>, <c>Binding</c>,
+/// <c>Location</c>, <c>Offset</c>, and for
+/// <see cref="ReadMatrixMembers"/> <c>RowMajor</c>, <c>ColMajor</c> and
+/// <c>MatrixStride</c>), plus, for
 /// <see cref="ReadAbortMessageLayout"/>, the scalar, vector, array and struct
 /// type opcodes, <c>OpConstant</c> / <c>OpConstantComposite</c> and
 /// <c>OpAbortKHR</c>. Anything else it steps over.</para>
@@ -38,6 +41,9 @@ internal static class SpirvDecorations
     private const uint OpMemberDecorate = 72;
     private const uint OpAbortKHR = 5121;
 
+    private const uint DecorationRowMajor = 4;
+    private const uint DecorationColMajor = 5;
+    private const uint DecorationMatrixStride = 7;
     private const uint DecorationLocation = 30;
     private const uint DecorationBinding = 33;
     private const uint DecorationDescriptorSet = 34;
@@ -208,6 +214,100 @@ internal static class SpirvDecorations
                 memberNames.TryGetValue((type, index), out string? memberName) ? memberName : string.Empty,
                 index,
                 instruction.Operands[3]));
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// Every struct member that carries <c>MatrixStride</c>, with its
+    /// <c>OpMemberName</c>, whether it is decorated <c>RowMajor</c> (rather than
+    /// <c>ColMajor</c>), that stride and its <c>Offset</c>.
+    /// </summary>
+    /// <remarks>
+    /// <c>RowMajor</c> and <c>ColMajor</c> here are SPIR-V's words, which are
+    /// the inverse of Slang's: see <c>SlangBufferMember.MatrixLayout</c>.
+    /// Throws <see cref="InvalidOperationException"/> when such a member lacks a
+    /// name, an <c>Offset</c>, or exactly one of <c>RowMajor</c> /
+    /// <c>ColMajor</c> — this is test code, where a shape the reader does not
+    /// understand should fail loudly.
+    /// </remarks>
+    public static List<(string MemberName, bool RowMajorDecorated, uint MatrixStride, uint Offset)>
+        ReadMatrixMembers(ReadOnlySpan<uint> words)
+    {
+        var memberNames = new Dictionary<(uint Type, uint Index), string>();
+        var strides = new Dictionary<(uint Type, uint Index), uint>();
+        var offsets = new Dictionary<(uint Type, uint Index), uint>();
+        var rowMajor = new HashSet<(uint Type, uint Index)>();
+        var colMajor = new HashSet<(uint Type, uint Index)>();
+
+        foreach (Instruction instruction in Instructions(words))
+        {
+            ReadOnlySpan<uint> o = instruction.Operands;
+
+            if (instruction.Opcode == OpMemberName && o.Length >= 3)
+            {
+                memberNames[(o[0], o[1])] = ReadLiteralString(o[2..]);
+
+                continue;
+            }
+
+            if (instruction.Opcode != OpMemberDecorate || o.Length < 3)
+            {
+                continue;
+            }
+
+            switch (o[2])
+            {
+                case DecorationRowMajor:
+                    rowMajor.Add((o[0], o[1]));
+
+                    break;
+
+                case DecorationColMajor:
+                    colMajor.Add((o[0], o[1]));
+
+                    break;
+
+                case DecorationMatrixStride when o.Length >= 4:
+                    strides[(o[0], o[1])] = o[3];
+
+                    break;
+
+                case DecorationOffset when o.Length >= 4:
+                    offsets[(o[0], o[1])] = o[3];
+
+                    break;
+
+                default:
+                    break;
+            }
+        }
+
+        var result = new List<(string, bool, uint, uint)>();
+
+        foreach (((uint Type, uint Index) member, uint stride) in strides)
+        {
+            if (!memberNames.TryGetValue(member, out string? name) || name.Length == 0)
+            {
+                throw new InvalidOperationException(
+                    $"Member {member.Index} of %{member.Type} carries MatrixStride but has no OpMemberName.");
+            }
+
+            if (!offsets.TryGetValue(member, out uint offset))
+            {
+                throw new InvalidOperationException($"Matrix member '{name}' of %{member.Type} has no Offset decoration.");
+            }
+
+            bool isRowMajor = rowMajor.Contains(member);
+
+            if (isRowMajor == colMajor.Contains(member))
+            {
+                throw new InvalidOperationException(
+                    $"Matrix member '{name}' of %{member.Type} does not carry exactly one of RowMajor / ColMajor.");
+            }
+
+            result.Add((name, isRowMajor, stride, offset));
         }
 
         return result;
