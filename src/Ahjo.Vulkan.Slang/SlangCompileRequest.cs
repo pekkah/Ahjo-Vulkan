@@ -64,6 +64,9 @@ public readonly record struct SlangCompileRequest
     /// <c>error[E50100]: no type conformances found</c>. Names are resolved when
     /// the program is linked, so a misspelling throws
     /// <see cref="ArgumentException"/> from <see cref="SlangSession.Compile"/>.
+    /// On <c>v2026.22</c> an implementation that holds a resource is not
+    /// supported here: <see cref="SlangProgram.Spirv"/> refuses it — see
+    /// <see cref="SlangProgramBuilder.AddTypeConformance"/> (#255).
     /// </remarks>
     public IReadOnlyList<SlangTypeConformance>? TypeConformances { get; init; }
 }

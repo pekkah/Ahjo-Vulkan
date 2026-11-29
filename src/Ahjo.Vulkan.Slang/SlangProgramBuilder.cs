@@ -33,10 +33,12 @@ namespace Ahjo.Vulkan.Slang;
 /// <c>specialize</c> and <c>link</c> have returned success. An API whose
 /// failure mode is SIGSEGV cannot ship behind a <c>try</c>.
 /// <see cref="AddTypeConformance"/> goes through
-/// <c>ISession::createTypeConformanceComponentType</c> instead, which was
-/// verified to link and emit valid SPIR-V for that same shader. If a later
-/// phase adds <c>Specialize</c>, it needs the pre-flight guard from the design
-/// spec's D9 rule 3 — not the bare call.</para>
+/// <c>ISession::createTypeConformanceComponentType</c> instead. On
+/// <c>v2026.22</c> it emits valid SPIR-V for that shader when the
+/// implementations hold plain data; for resource-carrying implementations see
+/// <see cref="AddTypeConformance"/>. If a later phase adds <c>Specialize</c>,
+/// it needs the pre-flight guard from the design spec's D9 rule 3 — not the
+/// bare call.</para>
 /// </remarks>
 public sealed unsafe class SlangProgramBuilder
 {
@@ -92,6 +94,18 @@ public sealed unsafe class SlangProgramBuilder
     /// <c>error[E50100]: no type conformances found</c>. This is the supported
     /// route for that case; see the type's remarks for why it is not
     /// <c>specialize</c>.</para>
+    /// <para><b>An implementation that holds a resource — a texture, sampler,
+    /// buffer or acceleration structure — is not supported behind an
+    /// interface-typed value on <c>v2026.22</c></b> (#255). With one
+    /// conformance to such a type, <see cref="Link"/> succeeds and
+    /// <see cref="SlangProgram.Spirv"/> throws
+    /// <see cref="SlangCompilationException"/>, unless the resource fields are
+    /// never read and optimization removes them, which leaves a valid module.
+    /// With two or more conformances of which any holds a resource, Slang
+    /// reports <c>error[E41014]</c> at <see cref="SlangProgram.Spirv"/>. Use
+    /// the concrete type, select the type at link time (<c>extern struct</c> /
+    /// <c>export struct</c>), or keep plain-data implementations that hold
+    /// indices into global resource arrays.</para>
     /// <para><b>Resolution is deferred to <see cref="Link"/>, on purpose.</b>
     /// A type name can only be looked up against a
     /// <c>ShaderReflection</c>, and obtaining one means having a composite

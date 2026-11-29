@@ -23,13 +23,18 @@ namespace Ahjo.Vulkan.Slang;
 /// <see cref="Spirv"/> — with <c>error[E50100]: no type conformances found</c>,
 /// until an implementation is named through
 /// <see cref="SlangCompileRequest.TypeConformances"/> or
-/// <see cref="SlangProgramBuilder.AddTypeConformance"/>.</para>
+/// <see cref="SlangProgramBuilder.AddTypeConformance"/>. <see cref="Spirv"/>
+/// also refuses two shapes of invalid SPIR-V that Slang <c>v2026.22</c> emits
+/// without a diagnostic — see its remarks (#255).
+/// <see cref="SlangStageAttribution.PerEntryPointUsage"/> reflection does not
+/// apply these checks, because it returns no code.</para>
 /// <para>Dispose this before the <see cref="SlangSession"/> it came from.</para>
 /// </remarks>
 public sealed unsafe class SlangProgram : IDisposable
 {
     private readonly SlangEntryPointInfo[] _entryPoints;
     private readonly nint[] _codeBlobs;
+
     private IComponentType* _linked;
     private string? _warnings;
     private SlangReflection? _programStageUnionReflection;
@@ -91,9 +96,9 @@ public sealed unsafe class SlangProgram : IDisposable
     /// <see langword="null"/> when nothing was reported.
     /// </summary>
     /// <remarks>
-    /// Grows as code is generated: <see cref="Spirv"/> appends whatever the
-    /// backend said about the entry point it compiled. A failure never lands
-    /// here — it throws <see cref="SlangCompilationException"/>.
+    /// Grows as code is generated: each entry point's first successful
+    /// <see cref="Spirv"/> call appends what the backend said. A failure never
+    /// lands here — it throws <see cref="SlangCompilationException"/>.
     /// </remarks>
     public string? Warnings => _warnings;
 
@@ -173,16 +178,39 @@ public sealed unsafe class SlangProgram : IDisposable
     /// same contract <c>SpirvBlob.Words</c> states
     /// (<c>src/Ahjo.Vulkan/Memory/SpirvBlob.cs:37-47</c>). Copy it if it has
     /// to outlive the program.</para>
-    /// <para>Code is generated once per index and cached, so repeated calls
-    /// return the same span.</para>
+    /// <para>Code is generated once per index and cached on success, so a later
+    /// call for that entry point returns the same span. Nothing is kept for an
+    /// entry point that failed or was refused: a later call generates it again
+    /// and throws the same way.</para>
     /// <para><b>A linked program is not necessarily a compilable one.</b> An
     /// interface-typed parameter with no type conformance in the linkage links,
     /// reflects and reports its entry points, and refuses only here — see the
     /// type's remarks.</para>
+    /// <para><b>Two checks stand between a generated module and the
+    /// caller.</b> On <c>v2026.22</c>, Slang reports success for each of these,
+    /// and this refuses it (#255):</para>
+    /// <list type="bullet">
+    /// <item><description>an <c>OpBitcast</c> that yields an opaque type or a
+    /// logical pointer — a program whose only type conformance names an
+    /// implementation that holds a resource;</description></item>
+    /// <item><description>an <c>OpCopyLogical</c> between types that do not
+    /// logically match — a read of an interface-typed field from an element of
+    /// an <c>RWStructuredBuffer</c> or
+    /// <c>RasterizerOrderedStructuredBuffer</c>, such a field in a struct
+    /// nested inside a constant buffer or parameter block, or a copy of a
+    /// buffer array sized by a specialization constant.</description></item>
+    /// </list>
+    /// <para>They are not a SPIR-V validator.
+    /// <see cref="SlangStageAttribution.PerEntryPointUsage"/> reflection does
+    /// not apply them, because it returns no code.</para>
+    /// <para>Entry points of one program can be generated with different layouts
+    /// for an interface block with no <c>[anyValueSize(N)]</c>; both are handed
+    /// out (#286).</para>
     /// </remarks>
     /// <exception cref="SlangCompilationException">
-    /// The backend refused to generate code for this entry point. There is no
-    /// path on which this returns an empty span instead.
+    /// The backend refused to generate code for this entry point, or the module
+    /// it generated contains one of the two invalid instructions above (#255).
+    /// There is no path on which this returns an empty span instead.
     /// </exception>
     public ReadOnlySpan<uint> Spirv(int entryPointIndex)
     {
@@ -202,6 +230,12 @@ public sealed unsafe class SlangProgram : IDisposable
 
             if (rc < 0 || code == null)
             {
+                // A failing call may still hand back a blob.
+                if (code != null)
+                {
+                    code->release();
+                }
+
                 // The one failure this package can say more about than Slang
                 // does: E50100 means an interface-typed parameter reached code
                 // generation with no implementation in the linkage, and the fix
@@ -229,6 +263,31 @@ public sealed unsafe class SlangProgram : IDisposable
 
                 throw new SlangCompilationException(
                     $"Slang compilation failed: getEntryPointCode({entryPointIndex}) produced {size} bytes, which is not a non-empty multiple of 4.",
+                    text,
+                    innerException: null);
+            }
+
+            // Slang can hand back an invalid module with a successful result
+            // code (#255). Checked before the blob is cached: nothing is kept on
+            // refusal, so a later call generates and refuses again.
+            var words = new ReadOnlySpan<uint>(code->getBufferPointer(), (int)(size / 4));
+
+            if (SlangOpaqueBitcast.TryFind(words, out uint resultId, out string produced))
+            {
+                code->release();
+
+                throw new SlangCompilationException(
+                    $"Slang compilation failed: getEntryPointCode({entryPointIndex}) for entry point '{_entryPoints[entryPointIndex].Name}' produced invalid SPIR-V: OpBitcast %{resultId} yields {produced}. The known cause is an interface implementation that holds a texture, sampler, buffer or acceleration structure and is the only type conformance in the program; Slang skips error[E41014] for that case. Keep resources out of the implementation, or select the type at link time (extern struct / export struct). See \"Resource-carrying implementations\" in the Ahjo.Vulkan.Slang README.",
+                    text,
+                    innerException: null);
+            }
+
+            if (SlangMismatchedCopy.TryFind(words, out uint copyId))
+            {
+                code->release();
+
+                throw new SlangCompilationException(
+                    $"Slang compilation failed: getEntryPointCode({entryPointIndex}) for entry point '{_entryPoints[entryPointIndex].Name}' produced invalid SPIR-V: OpCopyLogical %{copyId} copies between types that do not logically match. The causes measured on this Slang version are an interface-typed value in a buffer, and an array sized by a specialization constant in a buffer. For the first: reading such a field from an element of an RWStructuredBuffer or RasterizerOrderedStructuredBuffer (use a StructuredBuffer, or a read/write buffer of the interface type itself), and such a field in a struct nested inside a constant buffer or parameter block (declare the field directly in the block's element type, or read it from a StructuredBuffer). For the second: size the array with a compile-time constant. See \"Generated modules this package refuses\" in the Ahjo.Vulkan.Slang README.",
                     text,
                     innerException: null);
             }

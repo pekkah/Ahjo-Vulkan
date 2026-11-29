@@ -38,9 +38,9 @@ namespace Ahjo.Vulkan.Slang;
 /// refuses the binding or takes the capacity as a parameter.</para>
 /// <para>Everything except <see cref="ToJson"/> is computed once, eagerly, in
 /// the constructor; the spans this type hands out are views over those arrays
-/// and stay valid for its lifetime. Reflection is setup-time — the wrapper's
-/// zero-per-frame-allocation invariant does not apply here and no benchmark
-/// covers it.</para>
+/// and stay valid for its lifetime. That one is computed on demand and cached.
+/// Reflection is setup-time — the wrapper's zero-per-frame-allocation invariant
+/// does not apply here and no benchmark covers it.</para>
 /// </remarks>
 public sealed unsafe class SlangReflection
 {
@@ -77,6 +77,10 @@ public sealed unsafe class SlangReflection
     private readonly (uint Set, uint Slot)[] _bufferLayoutKeys;
     private readonly SlangBufferLayout[] _bufferLayouts;
     private readonly SlangBufferLayout? _pushConstantLayout;
+
+    // Why both push-constant members throw, or null. Raised when they are read,
+    // never during construction.
+    private readonly string? _pushConstantRefusal;
 
     /// <summary>
     /// The program this reflection was read from, kept only so
@@ -120,40 +124,32 @@ public sealed unsafe class SlangReflection
 
         var state = new WalkState();
 
-        // setOf(global scope) = 0. Not "the global scope owns set 0" — a
-        // program whose global scope declares only ParameterBlocks has no
-        // descriptors of its own, and its first block lands in set 0.
-        //
-        // UnwrapGlobalScope is what makes the argument a struct scope in every
-        // case: once a module declares loose ordinary data at file scope, Slang
-        // hands back a constant-buffer *wrapper* whose descriptor-set records are
-        // unusable (issue #180).
-        Walk(
-            UnwrapGlobalScope(layout, SlangApi.spReflection_getGlobalParamsTypeLayout(layout), state),
-            absoluteSet: 0,
-            isParameterBlockElement: false,
-            scopeName: string.Empty,
-            scopeIsSpecializable: false,
-            state);
+        List<EntryPushBlock> entryPushBlocks = WalkScopes(layout, _entryPoints, state, out int globalPushRangeCount);
 
         _pushConstantRanges = BuildPushConstantRanges(
-            layout, state.PushConstantRangeCount, programStages, out _pushConstantLayout);
+            layout, globalPushRangeCount, programStages, out _pushConstantLayout);
 
-        AddBufferLayoutsFromBindingRangeFacts(state);
+        int pushBlockCount = _pushConstantRanges.Length + entryPushBlocks.Count;
+
+        if (pushBlockCount > 1)
+        {
+            _pushConstantRefusal = MoreThanOnePushBlockMessage(_pushConstantRanges, entryPushBlocks);
+        }
+        else
+        {
+            if (entryPushBlocks.Count == 1)
+            {
+                _pushConstantRanges = BuildEntryPushConstantRanges(entryPushBlocks[0], out _pushConstantLayout);
+            }
+
+            _pushConstantRefusal = _pushConstantLayout?.Refusal;
+        }
 
         ApplyStages(linked, state.Pending, _entryPoints, programStages, attribution);
-        Group(state.Pending, state.Facts, out _setIndices, out _setStarts, out _bindings);
+        PendingBinding[] declarations = SortBySetAndSlot(state.Pending);
 
-        _bufferLayoutKeys = new (uint, uint)[state.BufferLayouts.Count];
-        _bufferLayouts = new SlangBufferLayout[state.BufferLayouts.Count];
-
-        for (int i = 0; i < state.BufferLayouts.Count; i++)
-        {
-            (uint set, uint slot, SlangBufferLayout bufferLayout) = state.BufferLayouts[i];
-
-            _bufferLayoutKeys[i] = (set, slot);
-            _bufferLayouts[i] = bufferLayout;
-        }
+        BuildBufferLayouts(declarations, out _bufferLayoutKeys, out _bufferLayouts);
+        Group(MergeIdentical(declarations), out _setIndices, out _setStarts, out _bindings);
 
         SetLayoutSlotCount = _setIndices.Length == 0 ? 0 : _setIndices[^1] + 1;
     }
@@ -170,6 +166,9 @@ public sealed unsafe class SlangReflection
     /// when the program declares no descriptors.
     /// </summary>
     /// <remarks>
+    /// <para><b>A descriptor heap is not counted.</b> A program that uses
+    /// <c>DescriptorHandle</c> binds one more set, which reflection does not
+    /// report (#287).</para>
     /// <para><b>A Slang program's descriptor set indices need not be
     /// contiguous.</b> <c>PipelineLayoutDescription.SetLayouts</c> is
     /// positional, so a caller allocates <see cref="SetLayoutSlotCount"/>
@@ -201,14 +200,34 @@ public sealed unsafe class SlangReflection
     /// Push-constant ranges, or an empty span when the program declares none.
     /// </summary>
     /// <remarks>
-    /// <c>Stages</c> is the union of the program's entry-point stages in
-    /// <em>both</em> <see cref="SlangStageAttribution"/> modes:
+    /// <para>The one block is either a global <c>[[vk::push_constant]]</c>
+    /// parameter or the ordinary data of one entry point's <c>uniform</c>
+    /// parameters. An entry block takes the entry point's name and that entry
+    /// point's stage.</para>
+    /// <para><see cref="SlangPushConstantRange.Size"/> is the size as declared
+    /// and may not be a multiple of 4. The <c>Size</c> of the range
+    /// <c>SlangVulkanMapping.MapPushConstantRange</c> returns is rounded up to
+    /// one: it is the byte count for <c>vkCmdPushConstants</c>, with the tail
+    /// zeroed.</para>
+    /// <para>For a global block, <c>Stages</c> is the union of the program's
+    /// entry-point stages in <em>both</em>
+    /// <see cref="SlangStageAttribution"/> modes:
     /// <c>IMetadata::isParameterLocationUsed</c> reports a push constant as
     /// unused even for a stage whose SPIR-V demonstrably contains a
     /// <c>PushConstant</c> variable reading it, under every parameter category
-    /// and space swept, so there is no narrowing to be had.
+    /// and space swept, so there is no narrowing to be had.</para>
     /// </remarks>
-    public ReadOnlySpan<SlangPushConstantRange> PushConstantRanges => _pushConstantRanges;
+    /// <exception cref="NotSupportedException">
+    /// The program has more than one push-constant block — data on two entry
+    /// points, or entry-point data beside a global block — which all start at
+    /// byte 0; or the one block holds a value of an interface type in a layout
+    /// reflection cannot report. Two or more <em>global</em> blocks refuse the
+    /// whole reflection instead.
+    /// </exception>
+    public ReadOnlySpan<SlangPushConstantRange> PushConstantRanges
+        => _pushConstantRefusal is null
+            ? _pushConstantRanges
+            : throw new NotSupportedException(_pushConstantRefusal);
 
     /// <summary>Number of entry points in the linked program.</summary>
     public int EntryPointCount => _entryPoints.Length;
@@ -229,6 +248,17 @@ public sealed unsafe class SlangReflection
     /// Bindings of the <paramref name="index"/>-th populated set, ascending by
     /// <c>Slot</c>. Pair it with <see cref="SetIndex"/> for the set number.
     /// </summary>
+    /// <remarks>
+    /// <para>Includes what entry points declare as <c>uniform</c> parameters.
+    /// Those bindings carry their own entry point's stage in both
+    /// <see cref="SlangStageAttribution"/> modes. The set a
+    /// <c>DescriptorHandle</c> binds is not included (#287).</para>
+    /// <para><b><c>Slot</c> is not necessarily unique.</b> Declarations at one
+    /// binding that match (one binding type, one count and one buffer) are one
+    /// entry. Others are separate entries with one <c>Slot</c>, which
+    /// <c>SlangVulkanMapping.MapBindings</c> merges when they map to one
+    /// descriptor type and refuses when they do not (#255).</para>
+    /// </remarks>
     public ReadOnlySpan<SlangDescriptorBinding> Bindings(int index)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(index);
@@ -280,8 +310,52 @@ public sealed unsafe class SlangReflection
     /// <see langword="false"/>.</para>
     /// <para>Push-constant blocks are not descriptor bindings and are reached
     /// through <see cref="TryGetPushConstantLayout"/> instead.</para>
+    /// <para><b>A buffer holding a value of an interface type is reported only
+    /// when its layout is known to be right</b>, and throws otherwise. A
+    /// <c>Try</c> method throws here because the layout exists and cannot be
+    /// reported, which <see langword="false"/> would not say. The conditions, all
+    /// of which must hold, were measured against the emitted SPIR-V rather than
+    /// derived (#255, design spec E11 / E12): every such interface declares
+    /// <c>[anyValueSize(N)]</c> with <c>N</c> a multiple of 16 that is at least
+    /// 16; every member on the path to the value starts at a multiple of 16
+    /// within its struct; every struct holding one has a size that is a multiple
+    /// of 16; every array holding one has a stride that is a multiple of 16; and
+    /// the element's size is a multiple of 8. The binding itself is reported
+    /// either way.</para>
     /// </remarks>
+    /// <exception cref="NotSupportedException">
+    /// The buffer holds a value of an interface type in a layout reflection
+    /// cannot report, and the message names the interface or member and the
+    /// condition that failed. Or the binding is declared more than once with
+    /// different buffers, so there is no one layout, and the message names two of
+    /// the declarations; that is raised even where
+    /// <c>SlangVulkanMapping.MapBindings</c> maps the binding. Declarations that
+    /// differ only in their count have one layout.
+    /// </exception>
     public bool TryGetBufferLayout(uint set, uint slot, [NotNullWhen(true)] out SlangBufferLayout? layout)
+    {
+        if (!TryGetBufferLayoutUnchecked(set, slot, out layout))
+        {
+            return false;
+        }
+
+        if (layout.Refusal is string refusal)
+        {
+            layout = null;
+
+            throw new NotSupportedException(refusal);
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// <see cref="TryGetBufferLayout"/> without the refusal: the layout as Slang
+    /// reports it, right or wrong. For the tests that show which refusals are
+    /// wrong reports. At a binding declared with different buffers it is the
+    /// empty layout that carries that refusal.
+    /// </summary>
+    internal bool TryGetBufferLayoutUnchecked(uint set, uint slot, [NotNullWhen(true)] out SlangBufferLayout? layout)
     {
         // Linear, like TryGetSet: setup-time, and a program's buffer count is
         // single to low double digits.
@@ -301,16 +375,35 @@ public sealed unsafe class SlangReflection
     }
 
     /// <summary>
-    /// The layout of the program's <c>[[vk::push_constant]]</c> block, or
+    /// The layout of the program's push-constant block, or
     /// <see langword="false"/> when it declares none.
     /// </summary>
     /// <remarks>
-    /// <see cref="SlangBufferLayout.Size"/> is the same number
+    /// <para>The block is a global <c>[[vk::push_constant]]</c> parameter, or the
+    /// ordinary data of one entry point's <c>uniform</c> parameters, in which
+    /// case <see cref="SlangBufferLayout.Name"/> is the entry point's
+    /// name.</para>
+    /// <para><see cref="SlangBufferLayout.Size"/> is the same number
     /// <see cref="PushConstantRanges"/> reports as <c>Size</c>, and the members
-    /// are the bytes a caller writes into <c>vkCmdPushConstants</c>.
+    /// are at the offsets a caller writes them to. Both sizes are as declared
+    /// and may not be a multiple of 4. The byte count for
+    /// <c>vkCmdPushConstants</c> is the <c>Size</c> of the range
+    /// <c>SlangVulkanMapping.MapPushConstantRange</c> returns, with the bytes
+    /// past the declared size zeroed.</para>
     /// </remarks>
+    /// <exception cref="NotSupportedException">
+    /// The program has more than one push-constant block, or the one block holds
+    /// a value of an interface type in a layout reflection cannot report — the
+    /// first four conditions of <see cref="TryGetBufferLayout"/>. This
+    /// <c>Try</c> method throws because the block exists and cannot be reported.
+    /// </exception>
     public bool TryGetPushConstantLayout([NotNullWhen(true)] out SlangBufferLayout? layout)
     {
+        if (_pushConstantRefusal is not null)
+        {
+            throw new NotSupportedException(_pushConstantRefusal);
+        }
+
         layout = _pushConstantLayout;
 
         return layout is not null;
@@ -408,19 +501,152 @@ public sealed unsafe class SlangReflection
     }
 
     /// <summary>
-    /// Walks one scope — the global scope, or one <c>ParameterBlock</c>'s
-    /// element — collecting its descriptor bindings, the facts the binding-range
-    /// pass supplies for them, its buffer layouts and its push-constant range
-    /// count, and recursing into the parameter blocks it contains.
+    /// Walks every scope of a program into <paramref name="state"/>: the global
+    /// scope, then each entry point's. That order is the order of
+    /// <c>WalkState.Pending</c>, which names a merged binding.
+    /// </summary>
+    /// <param name="layout">The program layout.</param>
+    /// <param name="entryPoints">The program's entry points.</param>
+    /// <param name="state">Receives what the walk collects.</param>
+    /// <param name="globalPushRangeCount">
+    /// The push-constant ranges of the global scope alone, counted before the
+    /// entry-point scopes are walked.
+    /// </param>
+    /// <returns>The entry points' push-constant blocks.</returns>
+    private static List<EntryPushBlock> WalkScopes(
+        SlangProgramLayout* layout,
+        SlangEntryPointInfo[] entryPoints,
+        WalkState state,
+        out int globalPushRangeCount)
+    {
+        // setOf(global scope) = 0. Not "the global scope owns set 0" — a
+        // program whose global scope declares only ParameterBlocks has no
+        // descriptors of its own, and its first block lands in set 0.
+        //
+        // UnwrapGlobalScope is what makes the argument a struct scope in every
+        // case: once a module declares loose ordinary data at file scope, Slang
+        // hands back a constant-buffer *wrapper* whose descriptor-set records are
+        // unusable (issue #180).
+        Walk(
+            UnwrapGlobalScope(layout, SlangApi.spReflection_getGlobalParamsTypeLayout(layout), state),
+            absoluteSet: 0,
+            isParameterBlockElement: false,
+            scopeName: string.Empty,
+            scopeIsSpecializable: false,
+            state);
+
+        globalPushRangeCount = state.PushConstantRangeCount;
+
+        return WalkEntryPointScopes(layout, entryPoints, state);
+    }
+
+    /// <summary>
+    /// Walks each entry point's own scope — its <c>uniform</c> parameters — into
+    /// <paramref name="state"/>, and returns the push-constant blocks their
+    /// ordinary data became.
+    /// </summary>
+    /// <remarks>
+    /// <para>Measured against <c>OpDecorate</c> on <c>v2026.22</c> (#255, design
+    /// spec E18). A resource's binding is the scope's
+    /// <c>DESCRIPTOR_TABLE_SLOT</c> offset plus the range's index offset, and a
+    /// <c>ParameterBlock</c> parameter's set is the scope's
+    /// <c>SUB_ELEMENT_REGISTER_SPACE</c> offset plus the sub-object offset.
+    /// <b>Slang adds the scope's slot offset to every listed binding inside such
+    /// a block too, at every depth, but not to the block's implicit buffer at
+    /// 0</b> — reproduced here because the driver sees it.</para>
+    /// <para>A scope with ordinary data is a constant-buffer wrapper, and in
+    /// every probed graphics and compute shape that wrapper is a push-constant
+    /// block starting at byte 0.</para>
+    /// </remarks>
+    private static List<EntryPushBlock> WalkEntryPointScopes(
+        SlangProgramLayout* layout,
+        SlangEntryPointInfo[] entryPoints,
+        WalkState state)
+    {
+        var pushBlocks = new List<EntryPushBlock>();
+
+        for (int i = 0; i < entryPoints.Length; i++)
+        {
+            SlangEntryPointLayout* entryPoint = SlangApi.spReflection_getEntryPointByIndex(layout, (ulong)i);
+            SlangReflectionVariableLayout* scope = SlangApi.spReflectionEntryPoint_getVarLayout(entryPoint);
+            SlangReflectionTypeLayout* type = SlangApi.spReflectionVariableLayout_GetTypeLayout(scope);
+
+            nuint rawSlotBase = SlangApi.spReflectionVariableLayout_GetOffset(
+                scope, SlangParameterCategory.SLANG_PARAMETER_CATEGORY_DESCRIPTOR_TABLE_SLOT);
+            nuint rawSpaceBase = SlangApi.spReflectionVariableLayout_GetOffset(
+                scope, SlangParameterCategory.SLANG_PARAMETER_CATEGORY_SUB_ELEMENT_REGISTER_SPACE);
+
+            if (rawSlotBase > uint.MaxValue || rawSpaceBase > uint.MaxValue)
+            {
+                throw new NotSupportedException(
+                    $"Entry point '{entryPoints[i].Name}' reports a descriptor binding offset of {rawSlotBase} and a space offset of {rawSpaceBase} for its uniform parameters; one of these is Slang's sentinel for a value that depends on unresolved generic parameters or link-time constants. Reflect a fully specialized program.");
+            }
+
+            uint slotBase = (uint)rawSlotBase;
+            uint spaceBase = (uint)rawSpaceBase;
+
+            bool isPushBlock = false;
+
+            // == CONSTANT_BUFFER, never != STRUCT: see UnwrapGlobalScope.
+            if (SlangApi.spReflectionTypeLayout_getKind(type) == SlangTypeKind.SLANG_TYPE_KIND_CONSTANT_BUFFER)
+            {
+                uint categoryCount = SlangApi.spReflectionTypeLayout_GetCategoryCount(type);
+
+                for (uint c = 0; c < categoryCount; c++)
+                {
+                    isPushBlock |= SlangApi.spReflectionTypeLayout_GetCategoryByIndex(type, c)
+                        == SlangParameterCategory.SLANG_PARAMETER_CATEGORY_PUSH_CONSTANT_BUFFER;
+                }
+
+                if (!isPushBlock)
+                {
+                    throw new NotSupportedException(
+                        $"Entry point '{entryPoints[i].Name}' has a uniform scope that is a constant buffer but not a push-constant block. This package has not measured that shape and does not reflect it.");
+                }
+
+                type = SlangApi.spReflectionTypeLayout_GetElementTypeLayout(type);
+            }
+
+            if (SlangApi.spReflectionTypeLayout_getKind(type) != SlangTypeKind.SLANG_TYPE_KIND_STRUCT)
+            {
+                continue;
+            }
+
+            if (isPushBlock)
+            {
+                pushBlocks.Add(new EntryPushBlock(entryPoints[i].Name, entryPoints[i].Stage, (nint)type));
+            }
+
+            Walk(
+                type,
+                absoluteSet: 0,
+                isParameterBlockElement: false,
+                scopeName: string.Empty,
+                scopeIsSpecializable: false,
+                state,
+                slotShift: slotBase,
+                blockSpaceBase: spaceBase,
+                stages: entryPoints[i].Stage);
+        }
+
+        return pushBlocks;
+    }
+
+    /// <summary>
+    /// Walks one scope — the global scope, one entry point's scope, or one
+    /// <c>ParameterBlock</c>'s element — collecting its descriptor bindings, the
+    /// facts the binding-range pass supplies for them, its buffer layouts and its
+    /// push-constant range count, and recursing into the parameter blocks it
+    /// contains.
     /// </summary>
     /// <param name="structTypeLayout">The scope's type layout.</param>
     /// <param name="absoluteSet">
     /// The Vulkan set number this scope's own descriptors live in.
     /// </param>
     /// <param name="isParameterBlockElement">
-    /// <see langword="false"/> for the global scope only. Gates the synthesized
-    /// binding 0 in step 2 — the asymmetry is real and applying it to both
-    /// double-counts.
+    /// <see langword="false"/> for the global scope and for an entry point's
+    /// scope. Gates the synthesized binding 0 in step 2 — the asymmetry is real
+    /// and applying it to the global scope double-counts.
     /// </param>
     /// <param name="scopeName">
     /// The declaring <c>ParameterBlock</c> parameter's name, or empty for the
@@ -435,13 +661,30 @@ public sealed unsafe class SlangReflection
     /// about the block, and the block's only binding is the one step 2 makes.
     /// </param>
     /// <param name="state">Everything the walk accumulates.</param>
+    /// <param name="slotShift">
+    /// Added to every listed binding number of this scope and of the blocks under
+    /// it, never to a block's synthesized buffer at 0. Non-zero under an entry
+    /// point's scope only.
+    /// </param>
+    /// <param name="blockSpaceBase">
+    /// The set that the offsets of this scope's own <c>ParameterBlock</c>s are
+    /// relative to, when it is not <paramref name="absoluteSet"/>: an entry
+    /// point's scope.
+    /// </param>
+    /// <param name="stages">
+    /// The stages of every binding under this scope, in both attribution modes,
+    /// or <see langword="null"/> for the global scope's.
+    /// </param>
     private static void Walk(
         SlangReflectionTypeLayout* structTypeLayout,
         uint absoluteSet,
         bool isParameterBlockElement,
         string scopeName,
         bool scopeIsSpecializable,
-        WalkState state)
+        WalkState state,
+        uint slotShift = 0,
+        uint? blockSpaceBase = null,
+        ShaderStages? stages = null)
     {
         // ---- Step 0a: the per-scope descriptor space correction (issue #180).
         //
@@ -452,7 +695,11 @@ public sealed unsafe class SlangReflection
         Dictionary<(long Set, long Range), uint>? corrections = CollectSpaceCorrections(structTypeLayout);
 
         // ---- Step 0: the additive binding-range pass. ----
-        CollectBindingRangeFacts(structTypeLayout, absoluteSet, corrections, state.Facts);
+        Dictionary<(long Set, long Range), BindingFacts> facts = CollectBindingRangeFacts(structTypeLayout);
+
+        // (s, r) -> where its declaration landed in state.Pending.
+        var declared = new Dictionary<(long Set, long Range), int>();
+        int firstOfScope = state.Pending.Count;
 
         // ---- Step 1: this scope's own descriptor sets. ----
         long setCount = SlangApi.spReflectionTypeLayout_getDescriptorSetCount(structTypeLayout);
@@ -537,16 +784,28 @@ public sealed unsafe class SlangReflection
                 SlangBindingType bindingType =
                     SlangApi.spReflectionTypeLayout_getDescriptorSetDescriptorRangeType(structTypeLayout, s, r);
 
-                state.Pending.Add(new PendingBinding(
+                var declaration = new PendingBinding(
                     vkSet,
                     new SlangDescriptorBinding
                     {
-                        Slot = (uint)slot,
+                        Slot = (uint)slot + slotShift,
                         Count = descriptorCount,
                         Type = bindingType,
-                    }));
+                    },
+                    stages);
+
+                if (facts.TryGetValue((s, r), out BindingFacts fact))
+                {
+                    declaration = declaration.With(fact);
+                }
+
+                declared[(s, r)] = state.Pending.Count;
+                state.Pending.Add(declaration);
             }
         }
+
+        // ---- Step 1b: what a ConstantBuffer's element declares. ----
+        NameNestedResources(structTypeLayout, declared, firstOfScope, state);
 
         // ---- Step 2: the block's implicit uniform buffer. ----
         //
@@ -586,9 +845,12 @@ public sealed unsafe class SlangReflection
                     // By construction, not through MapBindingType — there is no
                     // Slang binding type for a range Slang does not report.
                     Type = SlangBindingType.SLANG_BINDING_TYPE_CONSTANT_BUFFER,
-                }));
-
-            state.BufferLayouts.Add((absoluteSet, 0, BuildBufferLayout(structTypeLayout, scopeName)));
+                },
+                stages)
+            {
+                Layout = BuildBufferLayout(structTypeLayout, scopeName, isPushConstant: false),
+                ElementType = (nint)SlangApi.spReflectionTypeLayout_GetType(structTypeLayout),
+            });
         }
 
         // ---- Step 3: recurse into ParameterBlocks. ----
@@ -632,11 +894,14 @@ public sealed unsafe class SlangReflection
 
             Walk(
                 SlangApi.spReflectionTypeLayout_GetElementTypeLayout(blockTypeLayout),
-                absoluteSet + (uint)spaceOffset,
+                (blockSpaceBase ?? absoluteSet) + (uint)spaceOffset,
                 isParameterBlockElement: true,
                 NameOfBindingRange(structTypeLayout, bindingRange),
                 SlangApi.spReflectionTypeLayout_isBindingRangeSpecializable(structTypeLayout, bindingRange) != 0,
-                state);
+                state,
+                slotShift,
+                blockSpaceBase: null,
+                stages);
         }
     }
 
@@ -731,6 +996,9 @@ public sealed unsafe class SlangReflection
                 + "link-time constants rather than a descriptor location. Reflect a fully specialized program.");
         }
 
+        // BuildBufferLayout drops the resource fields on its own: gAlbedo /
+        // gXform report GetSize(UNIFORM) = 0 and the zero-size rule in
+        // AppendMembers skips them, so this comes out as the loose members only.
         state.Pending.Add(new PendingBinding(
             (uint)rawSpace,
             new SlangDescriptorBinding
@@ -745,30 +1013,30 @@ public sealed unsafe class SlangReflection
                 // IsSpecializable stays false — there is no binding range to ask
                 // isBindingRangeSpecializable about.
                 Type = SlangBindingType.SLANG_BINDING_TYPE_CONSTANT_BUFFER,
-            }));
-
-        // BuildBufferLayout drops the resource fields on its own: gAlbedo /
-        // gXform report GetSize(UNIFORM) = 0 and the zero-size rule in
-        // AppendMembers skips them, so this comes out as the loose members only.
-        state.BufferLayouts.Add(
-            ((uint)rawSpace, (uint)rawSlot, BuildBufferLayout(element, ImplicitGlobalParamsName)));
+            })
+        {
+            Layout = BuildBufferLayout(element, ImplicitGlobalParamsName, isPushConstant: false),
+            ElementType = (nint)SlangApi.spReflectionTypeLayout_GetType(element),
+        });
 
         return element;
     }
 
     /// <summary>
     /// Step 0a — the per-scope descriptor space correction, keyed by the
-    /// <c>(descriptor set index, descriptor range index)</c> pair both readers
-    /// of a descriptor-set record resolve a binding to.
+    /// <c>(descriptor set index, descriptor range index)</c> pair the walk reads
+    /// a binding from.
     /// </summary>
     /// <remarks>
     /// <para>This exists because <b>Slang's descriptor-set view places a
     /// global-scope <c>ConstantBuffer&lt;T&gt;</c> that carries an explicit
     /// <c>[[vk::binding(n, space)]]</c> into the record for space 0</b>, while
-    /// keeping its binding index intact — so both the walk and the binding-range
-    /// join key it to set 0, and silently rename whatever legitimately owns that
-    /// key (issue #180, and
-    /// <c>docs/design/specs/2026-08-03-issue-180-constantbuffer-space-design.md</c>).</para>
+    /// keeping its binding index intact — so the walk would report it in set 0,
+    /// on top of whatever legitimately owns that binding (issue #180, and
+    /// <c>docs/design/specs/2026-08-03-issue-180-constantbuffer-space-design.md</c>).
+    /// A declaration can own several ranges of that record (a
+    /// <c>ConstantBuffer</c> inside a <c>ConstantBuffer</c>), and every one of
+    /// them is misplaced the same way (#255).</para>
     /// <para>The repair source is the <em>declaring field's</em>
     /// <c>spReflectionVariableLayout_GetSpace(field, DESCRIPTOR_TABLE_SLOT)</c>,
     /// which is a different accessor and does carry the space.</para>
@@ -836,15 +1104,18 @@ public sealed unsafe class SlangReflection
             {
                 SlangBindingType type = SlangApi.spReflectionTypeLayout_getBindingRangeType(structTypeLayout, br);
 
-                // The same three skips as CollectBindingRangeFacts, for the same
-                // reasons — see its remarks: a block is step 3's, a push
-                // constant joins to slot 0 of somebody else's set, and an
+                // The same skips as TryGetFirstRange, for the same reasons (see
+                // CollectBindingRangeFacts): a block is step 3's, a push
+                // constant joins to slot 0 of somebody else's set, an
                 // existential value joins to the block's own synthesized
-                // binding. Correcting any of their spaces would move a key that
-                // this walk never emits a binding for.
+                // binding, and a varying parameter is not a descriptor.
+                // Correcting any of their spaces would move a key that this walk
+                // never emits a binding for.
                 if (type is SlangBindingType.SLANG_BINDING_TYPE_PARAMETER_BLOCK
                          or SlangBindingType.SLANG_BINDING_TYPE_PUSH_CONSTANT
-                         or SlangBindingType.SLANG_BINDING_TYPE_EXISTENTIAL_VALUE)
+                         or SlangBindingType.SLANG_BINDING_TYPE_EXISTENTIAL_VALUE
+                         or SlangBindingType.SLANG_BINDING_TYPE_VARYING_INPUT
+                         or SlangBindingType.SLANG_BINDING_TYPE_VARYING_OUTPUT)
                 {
                     continue;
                 }
@@ -859,14 +1130,18 @@ public sealed unsafe class SlangReflection
 
                 long recordSpace = SlangApi.spReflectionTypeLayout_getDescriptorSetSpaceOffset(structTypeLayout, s);
 
-                if (recordSpace < 0)
+                if (recordSpace < 0 || recordSpace == (long)rawSpace)
                 {
                     continue;
                 }
 
-                if (recordSpace != (long)rawSpace)
+                // Every range the declaration owns in this record, not only the
+                // first: a ConstantBuffer inside a ConstantBuffer sits after it.
+                long owned = SlangApi.spReflectionTypeLayout_getBindingRangeDescriptorRangeCount(structTypeLayout, br);
+
+                for (long k = 0; k < owned; k++)
                 {
-                    (result ??= [])[(s, r)] = (uint)rawSpace;
+                    (result ??= [])[(s, r + k)] = (uint)rawSpace;
                 }
             }
         }
@@ -889,32 +1164,27 @@ public sealed unsafe class SlangReflection
             : (uint)spaceOffset;
 
     /// <summary>
-    /// Step 0 — the binding-range pass: everything Slang knows about a binding
-    /// that its descriptor-range list does not carry.
+    /// Step 0 — the binding-range pass: everything Slang knows about a
+    /// declaration that its descriptor-range list does not carry, keyed by the
+    /// <c>(descriptor set index, descriptor range index)</c> of the first range
+    /// the declaration owns in this scope.
     /// </summary>
     /// <remarks>
     /// <para><b>Route 1 of spec E8's ladder, measured before it was written.</b>
     /// The concern was that <c>getBindingRangeDescriptorSetIndex</c> /
     /// <c>getBindingRangeFirstDescriptorRangeIndex</c> would turn out to be the
     /// same kind of call as <c>getSubObjectRangeSpaceOffset</c>, which looks
-    /// right in the header and returns <c>0</c> for everything. They are not.
-    /// Measured on <c>v2026.14.1</c> / win-x64, the keys this pass computes
-    /// match the SPIR-V-verified walk exactly:</para>
-    /// <list type="bullet">
-    /// <item><description><c>ReflectionGlobals</c> — br 0..3 join to
-    /// <c>(0,0) gXform</c>, <c>(0,1) gAlbedo</c>, <c>(0,2) gSampler</c>,
-    /// <c>(0,3) gOut</c>, which are the four <c>OpName</c>s the emitted module
-    /// decorates at those very <c>(set, binding)</c> pairs.</description></item>
-    /// <item><description><c>ReflectionSparseSets</c> — br 1 reports
-    /// <c>s = 1</c> and a space offset of <b>2</b>, joining to
-    /// <c>(2,7) gSamp</c> rather than to the loop index's <c>(1,7)</c>. So this
-    /// pass reads the space offset the same way step 1 does, and a sparse
-    /// program does not silently key one set low.</description></item>
-    /// <item><description><c>ReflectionBlockOrdinaryData</c> — inside
-    /// <c>gWith</c>'s scope, br 0/1 join to <c>(0,1)</c> and <c>(0,2)</c>: the
-    /// shift the implicit uniform buffer causes is already in the numbers.</description></item>
-    /// </list>
-    /// <para><b>All three skips are load-bearing, not tidiness.</b> A
+    /// right in the header and returns <c>0</c> for everything. They are not:
+    /// the pairs they return resolve to the bindings the SPIR-V-verified walk
+    /// reads at the same pairs.</para>
+    /// <para>The key is the declaration's own descriptor range, not its
+    /// <c>(set, slot)</c>: two declarations can share a slot, and each still
+    /// owns a distinct range, so facts travel with the declaration (#255).</para>
+    /// <para><b>Every skip in <see cref="TryGetFirstRange"/> is load-bearing,
+    /// not tidiness.</b> An entry point's
+    /// varying parameters own binding ranges too
+    /// (<c>VARYING_INPUT</c> / <c>VARYING_OUTPUT</c>), which are not descriptors
+    /// and would transplant their names onto real ones (#255, design spec E18). A
     /// <c>PARAMETER_BLOCK</c> range reports <c>s = -1</c> and step 3 recurses
     /// into it. A <c>PUSH_CONSTANT</c> range reports a real
     /// <c>(s, r)</c> that resolves to <b>slot 0 of the enclosing set</b> —
@@ -930,11 +1200,85 @@ public sealed unsafe class SlangReflection
     /// descriptor walk and a key it fails to produce costs a name, not a
     /// binding.</para>
     /// </remarks>
-    private static void CollectBindingRangeFacts(
+    private static Dictionary<(long Set, long Range), BindingFacts> CollectBindingRangeFacts(
+        SlangReflectionTypeLayout* structTypeLayout)
+    {
+        long bindingRangeCount = SlangApi.spReflectionTypeLayout_getBindingRangeCount(structTypeLayout);
+        var into = new Dictionary<(long Set, long Range), BindingFacts>();
+
+        for (long br = 0; br < bindingRangeCount; br++)
+        {
+            SlangBindingType type = SlangApi.spReflectionTypeLayout_getBindingRangeType(structTypeLayout, br);
+
+            if (!TryGetFirstRange(structTypeLayout, br, type, out long s, out long r))
+            {
+                continue;
+            }
+
+            into[(s, r)] = ReadFacts(structTypeLayout, br, type);
+        }
+
+        return into;
+    }
+
+    /// <summary>
+    /// The first descriptor range a binding range owns in its scope, or
+    /// <see langword="false"/> for a kind that declares no descriptor of this
+    /// scope.
+    /// </summary>
+    private static bool TryGetFirstRange(
         SlangReflectionTypeLayout* structTypeLayout,
-        uint absoluteSet,
-        Dictionary<(long Set, long Range), uint>? corrections,
-        Dictionary<(uint Set, uint Slot), BindingFacts> into)
+        long bindingRange,
+        SlangBindingType type,
+        out long set,
+        out long range)
+    {
+        set = -1;
+        range = -1;
+
+        if (type is SlangBindingType.SLANG_BINDING_TYPE_PARAMETER_BLOCK
+                 or SlangBindingType.SLANG_BINDING_TYPE_PUSH_CONSTANT
+                 or SlangBindingType.SLANG_BINDING_TYPE_EXISTENTIAL_VALUE
+                 or SlangBindingType.SLANG_BINDING_TYPE_VARYING_INPUT
+                 or SlangBindingType.SLANG_BINDING_TYPE_VARYING_OUTPUT)
+        {
+            return false;
+        }
+
+        // A range that owns no descriptor range still reports indices, which are
+        // another declaration's.
+        if (SlangApi.spReflectionTypeLayout_getBindingRangeDescriptorRangeCount(structTypeLayout, bindingRange) <= 0)
+        {
+            return false;
+        }
+
+        set = SlangApi.spReflectionTypeLayout_getBindingRangeDescriptorSetIndex(structTypeLayout, bindingRange);
+        range = SlangApi.spReflectionTypeLayout_getBindingRangeFirstDescriptorRangeIndex(structTypeLayout, bindingRange);
+
+        return set >= 0 && range >= 0;
+    }
+
+    // getBindingRangeImageFormat is NOT total — see ImageFormatOf.
+    private static BindingFacts ReadFacts(
+        SlangReflectionTypeLayout* structTypeLayout,
+        long bindingRange,
+        SlangBindingType type)
+        => new(
+            NameOfBindingRange(structTypeLayout, bindingRange),
+            ImageFormatOf(structTypeLayout, bindingRange, type),
+            SlangApi.spReflectionTypeLayout_isBindingRangeSpecializable(structTypeLayout, bindingRange) != 0,
+            (nint)SlangApi.spReflectionTypeLayout_getBindingRangeLeafTypeLayout(structTypeLayout, bindingRange));
+
+    /// <summary>
+    /// Gives the descriptors that a <c>ConstantBuffer</c>'s element declares
+    /// their own facts. They are listed in the enclosing scope, but only the
+    /// element's binding ranges say what they are.
+    /// </summary>
+    private static void NameNestedResources(
+        SlangReflectionTypeLayout* structTypeLayout,
+        Dictionary<(long Set, long Range), int> declared,
+        int firstOfScope,
+        WalkState state)
     {
         long bindingRangeCount = SlangApi.spReflectionTypeLayout_getBindingRangeCount(structTypeLayout);
 
@@ -942,40 +1286,119 @@ public sealed unsafe class SlangReflection
         {
             SlangBindingType type = SlangApi.spReflectionTypeLayout_getBindingRangeType(structTypeLayout, br);
 
-            if (type is SlangBindingType.SLANG_BINDING_TYPE_PARAMETER_BLOCK
-                     or SlangBindingType.SLANG_BINDING_TYPE_PUSH_CONSTANT
-                     or SlangBindingType.SLANG_BINDING_TYPE_EXISTENTIAL_VALUE)
+            if (type != SlangBindingType.SLANG_BINDING_TYPE_CONSTANT_BUFFER
+                || !TryGetFirstRange(structTypeLayout, br, type, out long s, out long r)
+                || !declared.TryGetValue((s, r), out int first)
+                || !TryGetStructElement(structTypeLayout, br, out SlangReflectionTypeLayout* element))
             {
                 continue;
             }
 
-            long s = SlangApi.spReflectionTypeLayout_getBindingRangeDescriptorSetIndex(structTypeLayout, br);
-            long r = SlangApi.spReflectionTypeLayout_getBindingRangeFirstDescriptorRangeIndex(structTypeLayout, br);
+            uint set = state.Pending[first].Set;
+            uint slot = state.Pending[first].Binding.Slot;
 
-            if (s < 0 || r < 0)
+            // With no ordinary data there is no buffer, and the first range is
+            // already the first thing inside it.
+            if (!HasUniformData(element))
+            {
+                state.Pending[first] = state.Pending[first].Unnamed();
+            }
+
+            var nested = new List<(uint Offset, SlangBindingType Type, BindingFacts Facts)>();
+
+            CollectNested(element, 0, depth: 0, nested);
+
+            foreach ((uint offset, SlangBindingType nestedType, BindingFacts fact) in nested)
+            {
+                for (int i = firstOfScope; i < state.Pending.Count; i++)
+                {
+                    PendingBinding candidate = state.Pending[i];
+
+                    if (!candidate.IsNamed
+                        && candidate.Set == set
+                        && candidate.Binding.Slot == slot + offset
+                        && candidate.Binding.Type == nestedType)
+                    {
+                        state.Pending[i] = candidate.With(fact);
+
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    private static bool TryGetStructElement(
+        SlangReflectionTypeLayout* structTypeLayout,
+        long bindingRange,
+        out SlangReflectionTypeLayout* element)
+    {
+        SlangReflectionTypeLayout* leaf =
+            SlangApi.spReflectionTypeLayout_getBindingRangeLeafTypeLayout(structTypeLayout, bindingRange);
+
+        element = leaf == null ? null : SlangApi.spReflectionTypeLayout_GetElementTypeLayout(leaf);
+
+        // == STRUCT before any field or binding-range call: see ImageFormatOf.
+        return element != null
+            && SlangApi.spReflectionTypeLayout_getKind(element) == SlangTypeKind.SLANG_TYPE_KIND_STRUCT;
+    }
+
+    private static bool HasUniformData(SlangReflectionTypeLayout* typeLayout)
+        => SlangApi.spReflectionTypeLayout_GetSize(
+            typeLayout, SlangParameterCategory.SLANG_PARAMETER_CATEGORY_UNIFORM) != 0;
+
+    /// <summary>
+    /// The descriptors one element declares, each at its binding offset from the
+    /// enclosing buffer.
+    /// </summary>
+    private static void CollectNested(
+        SlangReflectionTypeLayout* element,
+        uint baseOffset,
+        int depth,
+        List<(uint Offset, SlangBindingType Type, BindingFacts Facts)> into)
+    {
+        if (depth > MaxMemberDepth)
+        {
+            return;
+        }
+
+        long bindingRangeCount = SlangApi.spReflectionTypeLayout_getBindingRangeCount(element);
+
+        for (long br = 0; br < bindingRangeCount; br++)
+        {
+            SlangBindingType type = SlangApi.spReflectionTypeLayout_getBindingRangeType(element, br);
+
+            if (!TryGetFirstRange(element, br, type, out long s, out long r))
             {
                 continue;
             }
 
-            long spaceOffset = SlangApi.spReflectionTypeLayout_getDescriptorSetSpaceOffset(structTypeLayout, s);
-            long slot = SlangApi.spReflectionTypeLayout_getDescriptorSetDescriptorRangeIndexOffset(structTypeLayout, s, r);
+            long offset = SlangApi.spReflectionTypeLayout_getDescriptorSetDescriptorRangeIndexOffset(element, s, r);
 
-            // Step 1 is what refuses a sentinel here, with a message naming the
-            // range. This pass only declines to key one.
-            if (spaceOffset < 0 || slot < 0 || slot > uint.MaxValue)
+            if (offset < 0 || offset > uint.MaxValue)
             {
                 continue;
             }
 
-            // getBindingRangeImageFormat is NOT total — see ImageFormatOf.
-            // The space goes through step 0a's correction for the same reason
-            // step 1's does: both read the same record, and both are wrong when
-            // it is (issue #180).
-            into[(absoluteSet + SpaceOf(corrections, s, r, spaceOffset), (uint)slot)] = new BindingFacts(
-                NameOfBindingRange(structTypeLayout, br),
-                ImageFormatOf(structTypeLayout, br, type),
-                SlangApi.spReflectionTypeLayout_isBindingRangeSpecializable(structTypeLayout, br) != 0,
-                (nint)SlangApi.spReflectionTypeLayout_getBindingRangeLeafTypeLayout(structTypeLayout, br));
+            uint at = baseOffset + (uint)offset;
+            SlangBindingType rangeType =
+                SlangApi.spReflectionTypeLayout_getDescriptorSetDescriptorRangeType(element, s, r);
+
+            if (type == SlangBindingType.SLANG_BINDING_TYPE_CONSTANT_BUFFER
+                && TryGetStructElement(element, br, out SlangReflectionTypeLayout* inner))
+            {
+                // The buffer itself is a descriptor only when it has data.
+                if (HasUniformData(inner))
+                {
+                    into.Add((at, rangeType, ReadFacts(element, br, type)));
+                }
+
+                CollectNested(inner, at, depth + 1, into);
+            }
+            else
+            {
+                into.Add((at, rangeType, ReadFacts(element, br, type)));
+            }
         }
     }
 
@@ -1055,49 +1478,157 @@ public sealed unsafe class SlangReflection
     }
 
     /// <summary>
-    /// Spec D4(c) — a buffer layout for every binding whose leaf type has an
-    /// element with ordinary data: a standalone <c>ConstantBuffer&lt;T&gt;</c>,
-    /// the global scope's implicit constant buffer, a structured buffer's
-    /// element.
+    /// One layout per <c>(set, slot)</c> that has a buffer, or a refusal where
+    /// the declarations at it do not describe one buffer.
+    /// </summary>
+    /// <param name="declarations">Every declaration, ordered by set then slot.</param>
+    private static void BuildBufferLayouts(
+        PendingBinding[] declarations,
+        out (uint Set, uint Slot)[] keys,
+        out SlangBufferLayout[] layouts)
+    {
+        var foundKeys = new List<(uint Set, uint Slot)>();
+        var foundLayouts = new List<SlangBufferLayout>();
+
+        for (int i = 0; i < declarations.Length; i++)
+        {
+            declarations[i] = declarations[i].WithLayout();
+        }
+
+        for (int start = 0, end = 0; start < declarations.Length; start = end)
+        {
+            uint set = declarations[start].Set;
+            uint slot = declarations[start].Binding.Slot;
+            bool anyDescriptor = false;
+
+            for (end = start; end < declarations.Length
+                && declarations[end].Set == set && declarations[end].Binding.Slot == slot; end++)
+            {
+                anyDescriptor |= !declarations[end].Binding.Count.IsZero;
+            }
+
+            PendingBinding? first = null;
+            SlangBufferLayout? reported = null;
+            PendingBinding? other = null;
+
+            for (int i = start; i < end; i++)
+            {
+                // A zero-count declaration is not a descriptor, and speaks only
+                // when it is alone.
+                if (anyDescriptor && declarations[i].Binding.Count.IsZero)
+                {
+                    continue;
+                }
+
+                reported ??= declarations[i].Layout;
+
+                if (first is not { } head)
+                {
+                    first = declarations[i];
+                }
+                else if (!SameBuffer(head, declarations[i]))
+                {
+                    other ??= declarations[i];
+                }
+            }
+
+            if (reported is null)
+            {
+                continue;
+            }
+
+            if (other is { } differing)
+            {
+                reported = new SlangBufferLayout(reported.Name, 0, [])
+                {
+                    Refusal = $"Set {set} binding {slot} is declared more than once with different buffer element types ('{first!.Value.Binding.Name}' and '{differing.Binding.Name}'), so there is no one layout to report at this binding. SlangVulkanMapping.MapBindings still maps it when the declarations share a descriptor type; to read their layouts, give them different [[vk::binding]]s.",
+                };
+            }
+
+            foundKeys.Add((set, slot));
+            foundLayouts.Add(reported);
+        }
+
+        keys = [.. foundKeys];
+        layouts = [.. foundLayouts];
+    }
+
+    /// <summary>
+    /// Whether two declarations describe the same buffer: neither has one, or
+    /// both have the same element type, reported the same way.
+    /// </summary>
+    private static bool SameBuffer(in PendingBinding left, in PendingBinding right)
+    {
+        if (left.Layout is not { } a || right.Layout is not { } b)
+        {
+            return left.Layout is null && right.Layout is null;
+        }
+
+        return left.ElementType == right.ElementType
+            && a.Size == b.Size
+            && (a.Refusal is null) == (b.Refusal is null)
+            && a.Members.SequenceEqual(b.Members);
+    }
+
+    /// <summary>
+    /// Folds each declaration into an earlier one at the same <c>(set, slot)</c>
+    /// that has the same binding type, count and buffer. What is left sharing a
+    /// slot is a conflict, which <c>SlangVulkanMapping.MapBindings</c> refuses.
     /// </summary>
     /// <remarks>
-    /// A key a <c>ParameterBlock</c> already claimed in step 2 wins: that one is
-    /// built from the block's own element type layout, which is the same struct,
-    /// and re-adding it would leave two entries the linear lookup could return
-    /// either of.
+    /// Zero-count declarations are not descriptors and never merge; an unknown
+    /// count never equals another.
     /// </remarks>
-    private static void AddBufferLayoutsFromBindingRangeFacts(WalkState state)
+    private static List<PendingBinding> MergeIdentical(PendingBinding[] declarations)
     {
-        foreach (((uint set, uint slot), BindingFacts facts) in state.Facts)
+        var merged = new List<PendingBinding>(declarations.Length);
+
+        foreach (PendingBinding next in declarations)
         {
-            var leaf = (SlangReflectionTypeLayout*)facts.LeafTypeLayout;
+            int into = -1;
 
-            if (leaf == null)
+            for (int i = merged.Count - 1; i >= 0 && into < 0; i--)
             {
+                PendingBinding earlier = merged[i];
+
+                if (earlier.Set != next.Set || earlier.Binding.Slot != next.Binding.Slot)
+                {
+                    break;
+                }
+
+                if (!next.Binding.Count.IsZero
+                    && next.Binding.Count.Kind != SlangDescriptorCountKind.Unknown
+                    && earlier.Binding.Count == next.Binding.Count
+                    && earlier.Binding.Type == next.Binding.Type
+                    && SameBuffer(earlier, next))
+                {
+                    into = i;
+                }
+            }
+
+            if (into < 0)
+            {
+                merged.Add(next);
+
                 continue;
             }
 
-            SlangReflectionTypeLayout* element = SlangApi.spReflectionTypeLayout_GetElementTypeLayout(leaf);
+            SlangDescriptorBinding kept = merged[into].Binding;
 
-            if (element == null
-                || SlangApi.spReflectionTypeLayout_GetSize(
-                    element, SlangParameterCategory.SLANG_PARAMETER_CATEGORY_UNIFORM) == 0)
+            merged[into] = merged[into] with
             {
-                continue;
-            }
-
-            bool alreadyKeyed = false;
-
-            for (int i = 0; i < state.BufferLayouts.Count; i++)
-            {
-                alreadyKeyed |= state.BufferLayouts[i].Set == set && state.BufferLayouts[i].Slot == slot;
-            }
-
-            if (!alreadyKeyed)
-            {
-                state.BufferLayouts.Add((set, slot, BuildBufferLayout(element, facts.Name)));
-            }
+                Binding = kept with
+                {
+                    Stages = kept.Stages | next.Binding.Stages,
+                    ImageFormat = kept.ImageFormat == next.Binding.ImageFormat
+                        ? kept.ImageFormat
+                        : SlangImageFormat.SLANG_IMAGE_FORMAT_unknown,
+                    IsSpecializable = kept.IsSpecializable || next.Binding.IsSpecializable,
+                },
+            };
         }
+
+        return merged;
     }
 
     /// <summary>
@@ -1186,7 +1717,7 @@ public sealed unsafe class SlangReflection
                 + "VkPushConstantRange.Size can carry. Reflect a fully specialized program.");
         }
 
-        blockLayout = BuildBufferLayout(element, firstName);
+        blockLayout = BuildBufferLayout(element, firstName, isPushConstant: true);
 
         // Offset 0: with exactly one block there is nothing to offset past, and
         // Stages is the program union in both attribution modes — see the
@@ -1201,8 +1732,63 @@ public sealed unsafe class SlangReflection
     }
 
     /// <summary>
+    /// The range and member layout of the one push-constant block of a program
+    /// whose block is an entry point's ordinary <c>uniform</c> data. It takes the
+    /// entry point's name and stage.
+    /// </summary>
+    private static SlangPushConstantRange[] BuildEntryPushConstantRanges(
+        EntryPushBlock block,
+        out SlangBufferLayout? blockLayout)
+    {
+        var element = (SlangReflectionTypeLayout*)block.ElementTypeLayout;
+        nuint size = SlangApi.spReflectionTypeLayout_GetSize(
+            element, SlangParameterCategory.SLANG_PARAMETER_CATEGORY_UNIFORM);
+
+        if (size == 0 || size > uint.MaxValue)
+        {
+            throw new NotSupportedException(
+                $"Push-constant block '{block.Name}' reports a uniform size of {size}, which is not a byte count "
+                + "VkPushConstantRange.Size can carry. Reflect a fully specialized program.");
+        }
+
+        blockLayout = BuildBufferLayout(element, block.Name, isPushConstant: true);
+
+        return [new SlangPushConstantRange
+        {
+            Name = block.Name,
+            Stages = block.Stage,
+            Offset = 0,
+            Size = (uint)size,
+        }];
+    }
+
+    /// <summary>
+    /// The refusal the push-constant members raise when there is more than one
+    /// block, naming the global one, if any, and every entry point's.
+    /// </summary>
+    private static string MoreThanOnePushBlockMessage(
+        SlangPushConstantRange[] globalRanges,
+        List<EntryPushBlock> entryBlocks)
+    {
+        var names = new List<string>(globalRanges.Length + entryBlocks.Count);
+
+        foreach (SlangPushConstantRange range in globalRanges)
+        {
+            names.Add($"'{range.Name}'");
+        }
+
+        foreach (EntryPushBlock block in entryBlocks)
+        {
+            names.Add($"'{block.Name}'");
+        }
+
+        return $"This program has more than one push-constant block ({string.Join(", ", names)}). Slang starts every one at byte 0, so vkCmdPushConstants cannot give stages different values. Put the data in one global [[vk::push_constant]] block and declare no entry-point uniform data.";
+    }
+
+    /// <summary>
     /// Step 5 — fills <c>SlangDescriptorBinding.Stages</c> on everything the walk
-    /// collected.
+    /// collected. A binding with fixed stages — one an entry point declares —
+    /// takes them in both modes.
     /// </summary>
     private static void ApplyStages(
         IComponentType* linked,
@@ -1217,7 +1803,10 @@ public sealed unsafe class SlangReflection
             {
                 PendingBinding binding = pending[i];
 
-                pending[i] = binding with { Binding = binding.Binding with { Stages = programStages } };
+                pending[i] = binding with
+                {
+                    Binding = binding.Binding with { Stages = binding.FixedStages ?? programStages },
+                };
             }
 
             return;
@@ -1249,6 +1838,11 @@ public sealed unsafe class SlangReflection
 
                 for (int i = 0; i < pending.Count; i++)
                 {
+                    if (pending[i].FixedStages is not null)
+                    {
+                        continue;
+                    }
+
                     bool isUsed = false;
                     int queryRc = metadata->isParameterLocationUsed(
                         SlangParameterCategory.SLANG_PARAMETER_CATEGORY_DESCRIPTOR_TABLE_SLOT,
@@ -1278,26 +1872,30 @@ public sealed unsafe class SlangReflection
             // VkDescriptorSetLayoutBinding.stageFlags — no stage could ever
             // access the descriptor. Usage is reported post-optimization, so a
             // binding nothing touched lands here legitimately.
-            ShaderStages stages = used[i] == ShaderStages.None ? programStages : used[i];
             PendingBinding binding = pending[i];
+            ShaderStages stages = binding.FixedStages ?? (used[i] == ShaderStages.None ? programStages : used[i]);
 
             pending[i] = binding with { Binding = binding.Binding with { Stages = stages } };
         }
     }
 
     /// <summary>
-    /// Step 6 — stamps each binding with the binding-range pass's facts, then
-    /// sorts by set then slot and slices the flat binding array per populated
-    /// set.
+    /// The declarations ordered by set then slot, keeping walk order within one
+    /// slot (the sort is stable).
+    /// </summary>
+    private static PendingBinding[] SortBySetAndSlot(List<PendingBinding> pending)
+        => [.. pending.OrderBy(static p => p.Set).ThenBy(static p => p.Binding.Slot)];
+
+    /// <summary>
+    /// Step 6 — slices the sorted bindings per populated set.
     /// </summary>
     private static void Group(
-        List<PendingBinding> pending,
-        Dictionary<(uint Set, uint Slot), BindingFacts> facts,
+        List<PendingBinding> sorted,
         out uint[] setIndices,
         out int[] setStarts,
         out SlangDescriptorBinding[] bindings)
     {
-        if (pending.Count == 0)
+        if (sorted.Count == 0)
         {
             setIndices = [];
             setStarts = [0];
@@ -1306,15 +1904,9 @@ public sealed unsafe class SlangReflection
             return;
         }
 
-        PendingBinding[] sorted = [.. pending];
-
-        Array.Sort(sorted, static (a, b) => a.Set != b.Set
-            ? a.Set.CompareTo(b.Set)
-            : a.Binding.Slot.CompareTo(b.Binding.Slot));
-
         int distinctSets = 1;
 
-        for (int i = 1; i < sorted.Length; i++)
+        for (int i = 1; i < sorted.Count; i++)
         {
             if (sorted[i].Set != sorted[i - 1].Set)
             {
@@ -1324,11 +1916,11 @@ public sealed unsafe class SlangReflection
 
         setIndices = new uint[distinctSets];
         setStarts = new int[distinctSets + 1];
-        bindings = new SlangDescriptorBinding[sorted.Length];
+        bindings = new SlangDescriptorBinding[sorted.Count];
 
         int set = -1;
 
-        for (int i = 0; i < sorted.Length; i++)
+        for (int i = 0; i < sorted.Count; i++)
         {
             if (set < 0 || sorted[i].Set != setIndices[set])
             {
@@ -1337,22 +1929,10 @@ public sealed unsafe class SlangReflection
                 setStarts[set] = i;
             }
 
-            SlangDescriptorBinding binding = sorted[i].Binding;
-
-            // A binding with no fact is the ParameterBlock's synthesized
-            // uniform buffer, which carries the block's own name and
-            // specializability already.
-            bindings[i] = facts.TryGetValue((sorted[i].Set, binding.Slot), out BindingFacts fact)
-                ? binding with
-                {
-                    Name = fact.Name,
-                    ImageFormat = fact.ImageFormat,
-                    IsSpecializable = fact.IsSpecializable,
-                }
-                : binding;
+            bindings[i] = sorted[i].Binding;
         }
 
-        setStarts[distinctSets] = sorted.Length;
+        setStarts[distinctSets] = sorted.Count;
     }
 
     /// <summary>
@@ -1369,7 +1949,16 @@ public sealed unsafe class SlangReflection
     /// <see cref="ImageFormatOf"/> documents the one in it that takes the
     /// process down.
     /// </remarks>
-    private static SlangBufferLayout BuildBufferLayout(SlangReflectionTypeLayout* elementTypeLayout, string name)
+    /// <param name="elementTypeLayout">The buffer's element type layout.</param>
+    /// <param name="name">The layout's name.</param>
+    /// <param name="isPushConstant">
+    /// Whether this is a push-constant block, which the element-size condition on
+    /// interface values does not apply to: it is about structured stride.
+    /// </param>
+    private static SlangBufferLayout BuildBufferLayout(
+        SlangReflectionTypeLayout* elementTypeLayout,
+        string name,
+        bool isPushConstant)
     {
         nuint rawSize = SlangApi.spReflectionTypeLayout_GetSize(
             elementTypeLayout, SlangParameterCategory.SLANG_PARAMETER_CATEGORY_UNIFORM);
@@ -1381,16 +1970,158 @@ public sealed unsafe class SlangReflection
             size = 0;
         }
 
+        // Recorded on the layout, not thrown: the binding stays reportable, and
+        // one such buffer does not make a program unreflectable (#176).
+        string? clause = null;
+
+        bool holdsInterface = CheckInterfaces(elementTypeLayout, name, ref clause, depth: 0);
+
+        if (holdsInterface
+            && !isPushConstant
+            && rawSize % 8 != 0)
+        {
+            clause ??= $"the element size {rawSize} is not a multiple of 8";
+        }
+
+        string? refusal = clause is null
+            ? null
+            : $"Buffer '{name}' holds a value of an interface type, and Slang reflection cannot report its layout: {clause}. Declare [anyValueSize(N)] on the interface that types the value (a base interface's attribute does not count), with N a multiple of 16 and at least the largest implementation's size, and start every member that holds such a value on a 16-byte boundary. See \"Interface values in buffers\" in the Ahjo.Vulkan.Slang README.";
+
         if (SlangApi.spReflectionTypeLayout_getKind(elementTypeLayout) != SlangTypeKind.SLANG_TYPE_KIND_STRUCT)
         {
-            return new SlangBufferLayout(name, size, []);
+            return new SlangBufferLayout(name, size, []) { Refusal = refusal };
         }
 
         var members = new List<SlangBufferMember>();
 
         AppendMembers(elementTypeLayout, string.Empty, parentIndex: -1, baseOffset: 0, depth: 0, members);
 
-        return new SlangBufferLayout(name, size, [.. members]);
+        return new SlangBufferLayout(name, size, [.. members]) { Refusal = refusal };
+    }
+
+    /// <summary>
+    /// Whether <paramref name="typeLayout"/> holds a value of an interface type,
+    /// recording in <paramref name="refusal"/> the first reason reflection cannot
+    /// report where it lies.
+    /// </summary>
+    /// <remarks>
+    /// <para>Slang's front-end layout gives an interface value an alignment of 1
+    /// and a size of <c>16 + N</c>, with none of the std140 or std430 padding the
+    /// backend applies, and without <c>[anyValueSize(N)]</c> the emitted size is
+    /// inferred per code generation. <b>These conditions are measured against the
+    /// emitted SPIR-V, not derived</b> (#255, design spec E11 / E12): do not
+    /// relax one without measuring again.</para>
+    /// <para>Only interfaces, structs and arrays are walked. Every other kind
+    /// answers <see langword="false"/> without a further call: a nested block has
+    /// its own layout, and this call family is not total (see
+    /// <see cref="ImageFormatOf"/>).</para>
+    /// <para>Offsets, sizes and strides are compared as Slang returns them, so
+    /// its sentinels fail the condition.</para>
+    /// </remarks>
+    private static bool CheckInterfaces(
+        SlangReflectionTypeLayout* typeLayout,
+        string path,
+        ref string? refusal,
+        int depth)
+    {
+        // AppendMembers refuses a layout this deep; nothing to add here.
+        if (depth > MaxMemberDepth)
+        {
+            return false;
+        }
+
+        const SlangParameterCategory Uniform = SlangParameterCategory.SLANG_PARAMETER_CATEGORY_UNIFORM;
+
+        SlangTypeKind kind = SlangApi.spReflectionTypeLayout_getKind(typeLayout);
+
+        if (kind == SlangTypeKind.SLANG_TYPE_KIND_INTERFACE)
+        {
+            SlangReflectionType* type = SlangApi.spReflectionTypeLayout_GetType(typeLayout);
+            nuint size = SlangApi.spReflectionTypeLayout_GetSize(typeLayout, Uniform);
+            bool declaresSize;
+
+            // FindUserAttributeByName, not GetUserAttributeCount: the count is 0
+            // for a type this call finds the attribute on.
+            fixed (byte* attribute = "anyValueSize"u8)
+            {
+                declaresSize = SlangApi.spReflectionType_FindUserAttributeByName(type, (sbyte*)attribute) != null;
+            }
+
+            // 16 header bytes, then the payload. The size is tested against 32
+            // first because the subtraction is unsigned.
+            if (!declaresSize || size < 32 || (size - 16) % 16 != 0)
+            {
+                string typeName = SlangUtf8.ToString(SlangApi.spReflectionType_GetName(type)) ?? string.Empty;
+
+                refusal ??= declaresSize
+                    ? $"[anyValueSize] on interface '{typeName}' gives a payload of {(long)size - 16} bytes, not a multiple of 16 that is at least 16"
+                    : $"interface '{typeName}' at '{path}' declares no [anyValueSize(N)]";
+            }
+
+            return true;
+        }
+
+        if (kind == SlangTypeKind.SLANG_TYPE_KIND_STRUCT)
+        {
+            bool holds = false;
+            uint fieldCount = SlangApi.spReflectionTypeLayout_GetFieldCount(typeLayout);
+
+            for (uint f = 0; f < fieldCount; f++)
+            {
+                SlangReflectionVariableLayout* field = SlangApi.spReflectionTypeLayout_GetFieldByIndex(typeLayout, f);
+                SlangReflectionTypeLayout* fieldTypeLayout = SlangApi.spReflectionVariableLayout_GetTypeLayout(field);
+                string fieldPath = path + "." + NameOf(field);
+
+                if (!CheckInterfaces(fieldTypeLayout, fieldPath, ref refusal, depth + 1))
+                {
+                    continue;
+                }
+
+                holds = true;
+
+                nuint offset = SlangApi.spReflectionVariableLayout_GetOffset(field, Uniform);
+
+                if (offset % 16 != 0)
+                {
+                    refusal ??= $"member '{fieldPath}' is at offset {offset}, not a multiple of 16";
+                }
+
+                if (SlangApi.spReflectionTypeLayout_getKind(fieldTypeLayout) != SlangTypeKind.SLANG_TYPE_KIND_STRUCT)
+                {
+                    continue;
+                }
+
+                nuint fieldSize = SlangApi.spReflectionTypeLayout_GetSize(fieldTypeLayout, Uniform);
+
+                if (fieldSize % 16 != 0)
+                {
+                    refusal ??= $"struct member '{fieldPath}' has size {fieldSize}, not a multiple of 16";
+                }
+            }
+
+            return holds;
+        }
+
+        if (kind == SlangTypeKind.SLANG_TYPE_KIND_ARRAY)
+        {
+            SlangReflectionTypeLayout* element = SlangApi.spReflectionTypeLayout_GetElementTypeLayout(typeLayout);
+
+            if (!CheckInterfaces(element, path + "[]", ref refusal, depth + 1))
+            {
+                return false;
+            }
+
+            nuint stride = SlangApi.spReflectionTypeLayout_GetElementStride(typeLayout, Uniform);
+
+            if (stride % 16 != 0)
+            {
+                refusal ??= $"array '{path}' has element stride {stride}, not a multiple of 16";
+            }
+
+            return true;
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -1769,11 +2500,85 @@ public sealed unsafe class SlangReflection
     /// <summary>
     /// A binding plus the Vulkan set it landed in, before
     /// <c>Stages</c> is resolved and before grouping.
+    /// <c>FixedStages</c> is set for a binding an entry point declares, whose
+    /// stages are known without asking.
     /// </summary>
-    private readonly record struct PendingBinding(uint Set, SlangDescriptorBinding Binding);
+    private readonly record struct PendingBinding(
+        uint Set,
+        SlangDescriptorBinding Binding,
+        ShaderStages? FixedStages = null)
+    {
+        // Set by With: the declaration's leaf type layout, or 0.
+        public nint LeafTypeLayout { get; init; }
+
+        public bool IsNamed { get; init; }
+
+        // The buffer this declaration has, if any, and its element type.
+        public SlangBufferLayout? Layout { get; init; }
+
+        public nint ElementType { get; init; }
+
+        public PendingBinding With(in BindingFacts facts) => this with
+        {
+            Binding = Binding with
+            {
+                Name = facts.Name,
+                ImageFormat = facts.ImageFormat,
+                IsSpecializable = facts.IsSpecializable,
+            },
+            LeafTypeLayout = facts.LeafTypeLayout,
+            IsNamed = true,
+        };
+
+        public PendingBinding Unnamed() => this with
+        {
+            Binding = Binding with
+            {
+                Name = string.Empty,
+                ImageFormat = SlangImageFormat.SLANG_IMAGE_FORMAT_unknown,
+                IsSpecializable = false,
+            },
+            LeafTypeLayout = 0,
+            IsNamed = false,
+        };
+
+        /// <summary>
+        /// This declaration with the layout its leaf type gives it: a buffer
+        /// whose element carries ordinary data. A synthesized buffer already
+        /// has one.
+        /// </summary>
+        public PendingBinding WithLayout()
+        {
+            var leaf = (SlangReflectionTypeLayout*)LeafTypeLayout;
+
+            if (Layout is not null || leaf == null)
+            {
+                return this;
+            }
+
+            SlangReflectionTypeLayout* element = SlangApi.spReflectionTypeLayout_GetElementTypeLayout(leaf);
+
+            if (element == null || !HasUniformData(element))
+            {
+                return this;
+            }
+
+            return this with
+            {
+                Layout = BuildBufferLayout(element, Binding.Name, isPushConstant: false),
+                ElementType = (nint)SlangApi.spReflectionTypeLayout_GetType(element),
+            };
+        }
+    }
 
     /// <summary>
-    /// What the binding-range pass knows about a <c>(set, slot)</c> that the
+    /// One entry point's ordinary <c>uniform</c> data, which Slang lowers to a
+    /// push-constant block.
+    /// </summary>
+    private readonly record struct EntryPushBlock(string Name, ShaderStages Stage, nint ElementTypeLayout);
+
+    /// <summary>
+    /// What the binding-range pass knows about a declaration that the
     /// descriptor-range list does not carry.
     /// </summary>
     private readonly record struct BindingFacts(
@@ -1784,17 +2589,13 @@ public sealed unsafe class SlangReflection
 
     /// <summary>
     /// Everything <see cref="Walk"/> accumulates across its recursion. One
-    /// object rather than five by-ref parameters — the walk threads a scope
-    /// name and a specializability flag down as well now, and nine parameters
-    /// is not a signature anyone reads.
+    /// object rather than further by-ref parameters on a signature that already
+    /// threads a scope name, a specializability flag and the entry-scope offsets
+    /// down.
     /// </summary>
     private sealed class WalkState
     {
         public List<PendingBinding> Pending { get; } = [];
-
-        public Dictionary<(uint Set, uint Slot), BindingFacts> Facts { get; } = [];
-
-        public List<(uint Set, uint Slot, SlangBufferLayout Layout)> BufferLayouts { get; } = [];
 
         public int PushConstantRangeCount { get; set; }
     }

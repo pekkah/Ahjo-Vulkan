@@ -33,6 +33,12 @@ public readonly record struct SlangDescriptorBinding
     /// <para>The implicit uniform buffer a <c>ParameterBlock</c> owns at binding
     /// 0 of its space has no name of its own — Slang reports no descriptor range
     /// for it at all — so it takes the block parameter's name.</para>
+    /// <para>A resource inside a <c>ConstantBuffer&lt;T&gt;</c> is named by its
+    /// field in <c>T</c>. A binding merged from several matching declarations
+    /// takes the first one's name, in this order: the global scope (its implicit
+    /// buffer, its descriptors in Slang's range order, then its blocks), then the
+    /// entry points in composition order. The other names are not reported
+    /// (#255).</para>
     /// </remarks>
     public string Name { get; init; }
 
@@ -49,13 +55,17 @@ public readonly record struct SlangDescriptorBinding
     /// </remarks>
     public SlangDescriptorCount Count { get; init; }
 
-    /// <summary>The stages that reach this binding.</summary>
+    /// <summary>
+    /// The stages that reach this binding. For a binding merged from several
+    /// declarations, the union of theirs.
+    /// </summary>
     public ShaderStages Stages { get; init; }
 
     /// <summary>
     /// The format a storage image was declared with —
     /// <c>[[vk::image_format("rgba8")]]</c> — or
-    /// <c>SLANG_IMAGE_FORMAT_unknown</c> for everything else.
+    /// <c>SLANG_IMAGE_FORMAT_unknown</c> for everything else, including a
+    /// binding merged from declarations whose formats differ.
     /// </summary>
     /// <remarks>
     /// <para><b><c>SLANG_IMAGE_FORMAT_unknown</c> is not a benign default — it

@@ -8,7 +8,9 @@ namespace Ahjo.Vulkan.Slang;
 /// <c>SlangVulkanMapping.MapBindings(ReadOnlySpan{SlangDescriptorBinding}, SlangUnboundedCapacity)</c>
 /// only for a binding whose <see cref="SlangDescriptorBinding.Count"/> is not
 /// <see cref="SlangDescriptorCountKind.Fixed"/>, so an implementation may
-/// assume it is only ever asked about bindings it must size.
+/// assume it is only ever asked about bindings it must size. For a binding
+/// number declared more than once it is asked once, about the first unsized
+/// declaration.
 /// </remarks>
 /// <param name="binding">The binding whose capacity the caller must choose.</param>
 /// <returns>The number of descriptors to reserve. Must be non-zero.</returns>

@@ -109,9 +109,11 @@ null-terminated.
   (`docs/design/specs/2026-10-05-issue-244-245-device-fault-khr-design.md`), not
   editing the expected offsets.
 - **A zero-argument `abort()` kills the process.** It compiles cleanly and then
-  `Spirv(0)` crashes inside `getEntryPointCode` (0xC0000005; upstream
-  shader-slang/slang#13166). Always call `abort` with a format string. There is
-  no test for it, because the test would take the host down.
+  code generation crashes inside `getEntryPointCode` (0xC0000005; upstream
+  shader-slang/slang#13166). `Spirv` for the entry point that reaches it
+  crashes, and so does `PerEntryPointUsage` reflection. Always call `abort`
+  with a format string. There is no test for it, because the test would take the
+  host down.
 - `SlangProgram` can only be constructed from a successful
   `IComponentType::link`. Composition changes the layout — the same module
   reflected alone and inside a composite reports different sets and bindings —
@@ -134,15 +136,18 @@ null-terminated.
      `getEntryPointCode` for the entry point that consumes the block, inside
      `Slang::legalizeTypes`. There is no result code to check and no exception
      to catch, so no amount of wrapper discipline turns it into a diagnostic.
-  2. `createTypeConformanceComponentType` was verified on the *same* shader to
-     compose, link and emit valid SPIR-V — `Compose_TypeConformance_Links` is
-     that test. So the capability is not missing; only the crashing route to it
-     is.
+  2. `createTypeConformanceComponentType` was verified on the same shape, with
+     implementations that hold only a `float4`, to compose, link and emit valid
+     SPIR-V — `Compose_TypeConformance_Links` is that test. So for plain data
+     the capability is not missing; only the crashing route to it is. With
+     resource-carrying implementations this route does not work either on
+     `v2026.22`: see "Resource-carrying implementations (#255)" below.
   3. The interface-typed `ParameterBlock` case is
      specialization-**invariant** by design (spec E14): its reflected layout is
      byte-identical before and after, because what the block binds is one
      existential value buffer. `specialize()` would buy nothing here even if it
-     worked.
+     worked. That is a statement about the *reflected* layout, whose size is not
+     the emitted size (see "Resource-carrying implementations (#255)" below).
   4. `specialize()` *does* work for the `type_param` form, which is a different
      Slang mechanism and genuinely does change the layout. If a later phase
      wants it, it needs spec D9 rule 3's pre-flight guard — walk the
@@ -249,7 +254,74 @@ null-terminated.
   the typeflow pass rather than the legalizer, so expect no change. (Confirmed:
   `v2026.19` and `v2026.21` both contain it and both still crash, 2026-11-06.)
 
-## Reflection — eleven rules Slang does not hand you
+## Resource-carrying implementations (#255)
+
+Design record:
+`docs/design/specs/2026-11-28-issue-255-conformance-resources-design.md`.
+
+- **The defect.** On `v2026.22`, when the only type conformance in a program
+  names an implementation that holds a resource, Slang packs the resource into
+  the existential value buffer as integers and `OpBitcast`s them to the opaque
+  type (a `StructuredBuffer` field gives the logical-pointer variant). Every call
+  returns success, with no diagnostic, and `spirv-val` rejects the module. Both
+  shipped RIDs, byte-identical modules. With two or more conformances Slang
+  reports `error[E41014]`; some field kinds are diagnosed even with one.
+- **The guard.** `SlangProgram.Spirv` runs `Internal/SlangOpaqueBitcast` over the
+  generated words before caching the blob, and throws
+  `SlangCompilationException` on a match. It is **post-emit**, which is possible
+  because this path crashed in none of the measured cells (unlike
+  `specialize()`), and **unconditional**, because such a cast is invalid
+  wherever it came from. It recognises this one defect and is not a SPIR-V
+  validator.
+- **Two checks, in this order.** `Spirv` generates the requested entry point
+  only, applies the cast check above, then `Internal/SlangMismatchedCopy` (an
+  `OpCopyLogical` between types that do not logically match, spec E16), and
+  caches the module only if both pass. Nothing is kept on a failure or a
+  refusal. The copy check refuses two interface families, and its removal steps
+  in `docs/upstream/` need **both** repros to come out valid: an interface field
+  read from a read/write buffer element, and an interface value in a struct
+  nested inside a constant buffer or parameter block. It also refuses a copy of a
+  buffer array sized by a specialization constant, including the one shape SPIR-V
+  allows (two arrays with one length id): **keep the predicate** (spec D17).
+- **Do not widen the predicate, and do not replace it with a check on the
+  conforming type's field kinds** (spec, "Why not the alternatives"). The set of
+  result types is the one measured against `spirv-val`: it matched the 267
+  invalid modules of 488 and none of the 221 valid ones, on each platform. A
+  field-kind check in `Link` would refuse programs that emit valid SPIR-V (unused
+  conformances, unread resources at `Default`) and would reimplement Slang's
+  opaque-type classification over reflection.
+- **Retirement.** The guard comes out when a pinned Slang reports `E41014`, or
+  emits valid SPIR-V, for the repro in
+  `docs/upstream/slang-singleton-conformance-opaque-bitcast.{md,slang}`. The
+  report lists what to delete. `SlangResourceConformanceTests` failing after a
+  pin bump is the prompt to re-run it. Not filed upstream.
+- **Block size** of an interface-typed buffer is rule 12 below.
+- **The stage comparison was withdrawn**
+  ([#286](https://github.com/pekkah/Ahjo-Vulkan/issues/286)): entry points can
+  lay one unsized interface block out differently, and both are handed out. Do
+  not reintroduce it by making one entry point's generation depend on another's.
+- **Invalid output no check catches** (spec E20, E30, E31), handed out or worse:
+  a block with an interface field copied from a `ParameterBlock` into a local and
+  modified; a `groupshared` struct with an interface field; a write of an
+  interface field through a pointer (invalid on win-x64, never returns on
+  linux-x64); a resource-carrying implementation read from an interface field of
+  an `RWStructuredBuffer`; an entry-point `uniform` array of an interface
+  (segfault); not about interfaces, a write through a pointer to a concrete
+  struct; an element read or whole-struct load of a buffer array sized by a
+  specialization constant (no `ArrayStride`); for such an array in a structured
+  buffer, reflection also throws on win-x64 and ends the process on linux-x64
+  ([#288](https://github.com/pekkah/Ahjo-Vulkan/issues/288)); for a plain
+  descriptor array sized by a specialization constant
+  (`[vk::constant_id(0)] const int N = 4; Texture2D a[N];`), reflection throws
+  `SEHException` on win-x64, linux-x64 unverified
+  ([#288](https://github.com/pekkah/Ahjo-Vulkan/issues/288)); reading an element
+  of an array of an interface held in a read-only `StructuredBuffer` element
+  (crashes code generation); and two `ParameterBlock`s bound to one explicit set.
+  The checks are not SPIR-V validation and are not to be grown into it shape by
+  shape: that question is
+  [#284](https://github.com/pekkah/Ahjo-Vulkan/issues/284).
+
+## Reflection — fourteen rules Slang does not hand you
 
 Every one of these was measured against `OpDecorate DescriptorSet` / `Binding`
 in the SPIR-V Slang emitted, not read off a header, and every one of them looks
@@ -291,22 +363,29 @@ proves nothing.
    obvious candidate, reports **zero** descriptor sets rather than a sentinel
    count, so there is no fixture for it.
 
-6. **The binding-range pass is how a `(set, slot)` gets back to what declared
-   it, and it is route 1 of a measured ladder.**
-   `getBindingRangeDescriptorSetIndex` + `getBindingRangeFirstDescriptorRangeIndex`,
-   then the *same* `getDescriptorSetSpaceOffset` /
-   `getDescriptorSetDescriptorRangeIndexOffset` calls the walk uses, produce keys
-   that match the SPIR-V-verified bindings exactly — including the sparse case,
-   where `[[vk::binding(7, 2)]]` joins to set 2 rather than to its loop index.
-   Unlike `getSubObjectRangeSpaceOffset` (rule 1) these are **not** the wrong
-   functions; `Reflection_BindingNames_MatchTheSpirvVariableNames` is the oracle
-   and compares each reported name against the module's `OpName` at that very
-   `(set, binding)`. The pass is additive: it never modifies the descriptor walk,
-   so a key it cannot produce costs a name rather than a binding. Three binding
-   types are skipped and each skip is load-bearing — `PARAMETER_BLOCK` (the walk
-   recurses into it), `PUSH_CONSTANT` (it joins to slot 0 of the enclosing set,
-   which is somebody else's constant buffer), and `EXISTENTIAL_VALUE` (it joins
-   to the block's own synthesized binding and has a null leaf variable).
+6. **The binding-range pass is how a descriptor range gets back to what
+   declared it, and it is route 1 of a measured ladder.**
+   `getBindingRangeDescriptorSetIndex` + `getBindingRangeFirstDescriptorRangeIndex`
+   give the `(s, r)` the walk reads the binding at, including in the sparse case,
+   where `s` is not the set number. Unlike `getSubObjectRangeSpaceOffset` (rule 1)
+   these are **not** the wrong functions;
+   `Reflection_BindingNames_MatchTheSpirvVariableNames` is the oracle and compares
+   each reported name against the module's `OpName` at that very
+   `(set, binding)`. **Facts are keyed by the declaration's `(s, r)` and travel
+   with it**, never by `(set, slot)`: two declarations can share a slot, and a
+   slot-keyed map gives one of them the other's name (#255). The pass is
+   additive: it never modifies the descriptor walk, so a key it cannot produce
+   costs a name rather than a binding. **A binding range that owns no descriptor
+   range is skipped** (`getBindingRangeDescriptorRangeCount <= 0`): it still
+   reports indices, which are another declaration's, and walking its element
+   throws from Slang. A `ConstantBuffer`'s contents are listed in the enclosing
+   scope but named by its element's binding ranges, at `buffer slot + offset`,
+   recursively. Five binding types are skipped and each skip is load-bearing —
+   `PARAMETER_BLOCK` (the walk recurses into it), `PUSH_CONSTANT` (it joins to
+   slot 0 of the enclosing set, which is somebody else's constant buffer),
+   `EXISTENTIAL_VALUE` (it joins to the block's own synthesized binding and has a
+   null leaf variable), and `VARYING_INPUT` / `VARYING_OUTPUT` (an entry point's
+   varying parameters, which are not descriptors; rule 14).
 
 7. **`spReflectionTypeLayout_getBindingRangeImageFormat` is not a total
    function.** Called on the `SLANG_BINDING_TYPE_EXISTENTIAL_VALUE` range that a
@@ -381,9 +460,9 @@ proves nothing.
 9. **Slang's descriptor-set view loses the space of a global `ConstantBuffer<T>`
    that carries an explicit `[[vk::binding(n, space)]]`.** Measured on
    `v2026.14.1` / win-x64: the range is emitted into the record for space 0 with
-   its binding index intact, so both the walk and the binding-range join key it
-   to the wrong set — and, when something else already owns that key, silently
-   rename it. `CollectSpaceCorrections` repairs the space from the declaring
+   its binding index intact, so the walk reports it in the wrong set, on top of
+   whatever owns that binding there. `CollectSpaceCorrections` repairs the space
+   from the declaring
    field's `spReflectionVariableLayout_GetSpace(field, DESCRIPTOR_TABLE_SLOT)`,
    which agreed with `OpDecorate DescriptorSet` in all 19 shapes probed and was
    a no-op in the 13 Slang already gets right. **The correction is deliberately
@@ -392,7 +471,10 @@ proves nothing.
    call `GetFieldCount` on a scope whose kind is not `SLANG_TYPE_KIND_STRUCT`
    (rule 7's family is not total; a conformance-linked
    `ParameterBlock<ISurface>`'s element scope is `SLANG_TYPE_KIND_INTERFACE`).
-   Issue #180.
+   Issue #180. **The correction covers every range the declaration owns**
+   (`getBindingRangeDescriptorRangeCount`), not only the first: without that a
+   `ConstantBuffer` nested in one with an explicit set lands in set 0, where it
+   can merge with a real binding and vanish (#255).
 
 10. **The global scope is not always a struct.** Measured on `v2026.14.1` /
     win-x64: as soon as a module declares loose ordinary data at file scope
@@ -452,26 +534,89 @@ proves nothing.
     `MapBindings` omits, `MapBinding` refuses, `MapBinding(binding, count)`
     refuses.
 
-Two further constraints, both about refusing rather than guessing: more than one
-`[[vk::push_constant]]` block throws from **reflection** (it exposes a buffer
-*index*, not the byte offset `VkPushConstantRange.Offset` needs), and a
-matrix-typed vertex input throws from **`MapVertexAttribute`** (it returns one
-description and a matrix needs `SizeInLocations` of them; the per-location
-component count follows the matrix layout, measured in both). The split is
-deliberate: reflection can report a
-matrix perfectly well, and only the `VkFormat` mapping has to give up on it. Do
-not replace either throw with a plausible value — both produce a pipeline that
-builds and then mis-binds.
+12. **An interface value's layout is reported only where it was measured to be
+    right** (#255, design spec E11 / E12). Slang's reflection is front-end only:
+    it gives an interface value `16 + N` bytes at an alignment of 1, with none of
+    the std140 or std430 padding the backend applies, and without
+    `[anyValueSize(N)]` the emitted size is inferred per code generation, so no
+    single number exists (reflection says 32). `CheckInterfaces` records a
+    refusal on the `SlangBufferLayout` unless all of these hold:
+    - every interface on the path declares `[anyValueSize(N)]` itself (a base
+      interface's attribute does not count), `N` at least 16 and a multiple of 16;
+    - every field on the path starts at a multiple of 16 within its struct;
+    - every nested struct holding one has a size that is a multiple of 16;
+    - every array whose element holds one has a stride that is a multiple of 16;
+    - the buffer element's size is a multiple of 8 (not applied to push-constant
+      blocks: it is about structured stride).
 
-A *third* refusal was considered for #180 and deliberately not added (that
-issue's OPEN-1): `Group` does not check for two bindings sharing a `(set, slot)`,
-so should one ever survive rule 9's correction it still reaches
-`Device.CreateDescriptorSetLayout` — which validates only the
-variable-descriptor-count ordering
-(VUID-VkDescriptorSetLayoutBindingFlagsCreateInfo-pBindingFlags-03004) and
-nothing about slot uniqueness — silently.
+    The refusal is thrown when the layout is read, never during construction, so
+    the binding stays reportable (#176). **The conditions are a model of Slang's
+    padding, exact on what was measured: do not relax one without re-measuring.**
+    The attribute is found with `spReflectionType_FindUserAttributeByName`;
+    `spReflectionType_GetUserAttributeCount` returns `0` for the same type.
+    `SlangExistentialLayoutTests` asserts both directions against the SPIR-V
+    through `TryGetBufferLayoutUnchecked`; a precondition failing there after a
+    Slang bump means shader-slang/slang#12092 or #14181 moved.
+
+13. **The set `DescriptorHandle` binds is not reflected**
+    ([#287](https://github.com/pekkah/Ahjo-Vulkan/issues/287)). The space index
+    Slang reports for it is reserved even when nothing uses a handle, so that
+    number alone does not say the set exists.
+
+14. **Entry-point `uniform` parameters have their own scopes** (spec E18, D9),
+    from `spReflectionEntryPoint_getVarLayout`:
+    - a resource's binding is the scope's `DESCRIPTOR_TABLE_SLOT` offset plus the
+      range's index offset, and a `ParameterBlock` parameter's set is the scope's
+      `SUB_ELEMENT_REGISTER_SPACE` offset plus the sub-object offset. Both scope
+      offsets can be sentinels and throw;
+    - **Slang adds the scope's slot offset to every listed binding inside such a
+      block, at every depth, but not to the block's implicit buffer at 0.** It
+      looks like a bug and the driver sees it, so it is reproduced;
+    - rule 9's space correction applies here too, and both binding-range passes
+      skip `VARYING_INPUT` / `VARYING_OUTPUT`;
+    - ordinary data makes the scope a `CONSTANT_BUFFER` wrapper (test `==`, rule
+      10's reason) with the `PUSH_CONSTANT_BUFFER` category. A wrapper without it
+      is refused: no probed graphics or compute shape produces one;
+    - **every push-constant block starts at byte 0**, so only a program with
+      exactly one reports it. The package rejects ray-tracing stages when
+      linking, so this covers graphics and compute.
+
+Six further constraints, all about refusing rather than guessing:
+
+- Two or more global `[[vk::push_constant]]` blocks throw when **reflection** is
+  built (it exposes a buffer *index*, not the byte offset
+  `VkPushConstantRange.Offset` needs). A global block beside entry-point data, or
+  data on two entry points, throws from `PushConstantRanges` and
+  `TryGetPushConstantLayout` when they are read.
+- An interface value's layout (rule 12) throws from `TryGetBufferLayout`, or from
+  both push-constant members.
+- An unmeasured entry-point scope shape (rule 14) throws when reflection is
+  built.
+- A matrix-typed vertex input throws from **`MapVertexAttribute`** (it returns
+  one description and a matrix needs `SizeInLocations` of them; the per-location
+  component count follows the matrix layout, measured in both). The split is
+  deliberate: reflection can report a matrix perfectly well, and only the
+  `VkFormat` mapping has to give up on it.
+- Two descriptor types at one binding number throw from
+  **`MapBindings`**, before `capacity` is asked anything (#255).
+- Declarations at one `(set, slot)` with different buffers throw from
+  `TryGetBufferLayout`, even where `MapBindings` maps the binding (#255).
+
+Do not replace any of these throws with a plausible value — each would produce a
+pipeline that builds and then mis-binds.
+
+**Slot uniqueness is checked (reversing #180's OPEN-1, 2026-11-29).**
+Reflection merges declarations at one `(set, slot)` on Slang facts only: binding
+type, count (never an unknown one) and buffer element type with its layout. The
+mapper merges what is left by equal `VkDescriptorType`, with the largest count
+and every stage, and refuses two types. Never refuse in the constructor: one bad
+slot must not make a program unreflectable (#176). Do not compare
+`VkDescriptorType` in reflection: that interpretation belongs to
+`SlangVulkanMapping`.
 
 Stage attribution is opt-in (`SlangStageAttribution.PerEntryPointUsage`) because
-it costs a codegen per entry point. Push-constant stages stay the program union
-in **both** modes: `isParameterLocationUsed` reports a push constant as unused
-even for a stage whose SPIR-V provably reads it.
+it generates code, for every entry point. A global push-constant block has the
+program union as its stages in **both** modes: `isParameterLocationUsed` reports
+a push constant as unused even for a stage whose SPIR-V provably reads it. An
+entry point's push-constant block, and its `uniform` resources, have that entry
+point's stage in both modes (rule 14).

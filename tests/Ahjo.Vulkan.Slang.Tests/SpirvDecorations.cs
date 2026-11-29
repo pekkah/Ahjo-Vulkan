@@ -1,3 +1,5 @@
+using Ahjo.Vulkan.Native;
+
 namespace Ahjo.Vulkan.Slang.Tests;
 
 /// <summary>
@@ -16,7 +18,8 @@ namespace Ahjo.Vulkan.Slang.Tests;
 /// naming and decoration opcodes (<c>DescriptorSet</c>, <c>Binding</c>,
 /// <c>Location</c>, <c>Offset</c>, and for
 /// <see cref="ReadMatrixMembers"/> <c>RowMajor</c>, <c>ColMajor</c> and
-/// <c>MatrixStride</c>), plus, for
+/// <c>MatrixStride</c>), the array and struct types with <c>ArrayStride</c> for
+/// <see cref="ReadArrayStrides"/>, plus, for
 /// <see cref="ReadAbortMessageLayout"/>, the scalar, vector, array and struct
 /// type opcodes, <c>OpConstant</c> / <c>OpConstantComposite</c> and
 /// <c>OpAbortKHR</c>. Anything else it steps over.</para>
@@ -33,6 +36,7 @@ internal static class SpirvDecorations
     private const uint OpTypeFloat = 22;
     private const uint OpTypeVector = 23;
     private const uint OpTypeArray = 28;
+    private const uint OpTypeRuntimeArray = 29;
     private const uint OpTypeStruct = 30;
     private const uint OpConstant = 43;
     private const uint OpConstantComposite = 44;
@@ -43,6 +47,7 @@ internal static class SpirvDecorations
 
     private const uint DecorationRowMajor = 4;
     private const uint DecorationColMajor = 5;
+    private const uint DecorationArrayStride = 6;
     private const uint DecorationMatrixStride = 7;
     private const uint DecorationLocation = 30;
     private const uint DecorationBinding = 33;
@@ -311,6 +316,185 @@ internal static class SpirvDecorations
         }
 
         return result;
+    }
+
+    /// <summary>
+    /// Every <c>ArrayStride</c> whose array element is a struct, with the
+    /// element struct's <c>OpName</c> — for a structured buffer, the distance
+    /// between two elements.
+    /// </summary>
+    public static List<(string ElementStructName, uint Stride)> ReadArrayStrides(ReadOnlySpan<uint> words)
+    {
+        Dictionary<uint, string> names = ReadNames(words);
+        var structs = new HashSet<uint>();
+        var elements = new Dictionary<uint, uint>();
+        var strides = new List<(uint Type, uint Stride)>();
+
+        foreach (Instruction instruction in Instructions(words))
+        {
+            ReadOnlySpan<uint> o = instruction.Operands;
+
+            switch (instruction.Opcode)
+            {
+                case OpTypeStruct when o.Length >= 1:
+                    structs.Add(o[0]);
+
+                    break;
+
+                case OpTypeArray or OpTypeRuntimeArray when o.Length >= 2:
+                    elements[o[0]] = o[1];
+
+                    break;
+
+                case OpDecorate when o.Length >= 3 && o[1] == DecorationArrayStride:
+                    strides.Add((o[0], o[2]));
+
+                    break;
+
+                default:
+                    break;
+            }
+        }
+
+        var result = new List<(string, uint)>();
+
+        foreach ((uint type, uint stride) in strides)
+        {
+            if (elements.TryGetValue(type, out uint element) && structs.Contains(element))
+            {
+                result.Add((names.TryGetValue(element, out string? name) ? name : $"<id {element}>", stride));
+            }
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// The descriptor type of the variables the module decorates at
+    /// <paramref name="set"/> / <paramref name="binding"/>, read from their
+    /// pointee types. Fails when they do not agree on one.
+    /// </summary>
+    public static VkDescriptorType ReadDescriptorType(ReadOnlySpan<uint> words, uint set, uint binding)
+    {
+        var sets = new HashSet<uint>();
+        var bindings = new HashSet<uint>();
+        var bufferBlocks = new HashSet<uint>();
+        var structs = new HashSet<uint>();
+        var arrays = new Dictionary<uint, uint>();
+        var pointees = new Dictionary<uint, uint>();
+        var opaque = new Dictionary<uint, VkDescriptorType>();
+        var variables = new List<(uint Id, uint PointerType, uint StorageClass)>();
+
+        foreach (Instruction instruction in Instructions(words))
+        {
+            ReadOnlySpan<uint> o = instruction.Operands;
+
+            switch (instruction.Opcode)
+            {
+                case OpDecorate when o.Length >= 3 && o[1] == DecorationDescriptorSet && o[2] == set:
+                    sets.Add(o[0]);
+
+                    break;
+
+                case OpDecorate when o.Length >= 3 && o[1] == DecorationBinding && o[2] == binding:
+                    bindings.Add(o[0]);
+
+                    break;
+
+                // BufferBlock.
+                case OpDecorate when o.Length >= 2 && o[1] == 3:
+                    bufferBlocks.Add(o[0]);
+
+                    break;
+
+                // OpTypeImage: result, sampled type, Dim, depth, arrayed, MS, Sampled.
+                case 25 when o.Length >= 7:
+                    bool storage = o[6] == 2;
+
+                    opaque[o[0]] = o[2] switch
+                    {
+                        5 => storage
+                            ? VkDescriptorType.VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER
+                            : VkDescriptorType.VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+                        6 => VkDescriptorType.VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT,
+                        _ => storage
+                            ? VkDescriptorType.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+                            : VkDescriptorType.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                    };
+
+                    break;
+
+                // OpTypeSampler, OpTypeSampledImage, OpTypeAccelerationStructureKHR.
+                case 26 when o.Length >= 1:
+                    opaque[o[0]] = VkDescriptorType.VK_DESCRIPTOR_TYPE_SAMPLER;
+
+                    break;
+
+                case 27 when o.Length >= 1:
+                    opaque[o[0]] = VkDescriptorType.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+
+                    break;
+
+                case 5341 when o.Length >= 1:
+                    opaque[o[0]] = VkDescriptorType.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+
+                    break;
+
+                case OpTypeStruct when o.Length >= 1:
+                    structs.Add(o[0]);
+
+                    break;
+
+                case OpTypeArray or OpTypeRuntimeArray when o.Length >= 2:
+                    arrays[o[0]] = o[1];
+
+                    break;
+
+                // OpTypePointer: result, storage class, pointee.
+                case 32 when o.Length >= 3:
+                    pointees[o[0]] = o[2];
+
+                    break;
+
+                // OpVariable: result type, result, storage class.
+                case 59 when o.Length >= 3:
+                    variables.Add((o[1], o[0], o[2]));
+
+                    break;
+
+                default:
+                    break;
+            }
+        }
+
+        var found = new HashSet<VkDescriptorType>();
+
+        foreach ((uint id, uint pointerType, uint storageClass) in variables)
+        {
+            if (!sets.Contains(id) || !bindings.Contains(id))
+            {
+                continue;
+            }
+
+            uint pointee = pointees[pointerType];
+
+            while (arrays.TryGetValue(pointee, out uint element))
+            {
+                pointee = element;
+            }
+
+            // StorageBuffer is storage class 12.
+            found.Add(structs.Contains(pointee)
+                ? storageClass == 12 || bufferBlocks.Contains(pointee)
+                    ? VkDescriptorType.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+                    : VkDescriptorType.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                : opaque[pointee]);
+        }
+
+        return found.Count == 1
+            ? found.First()
+            : throw new InvalidOperationException(
+                $"({set}, {binding}) has {found.Count} descriptor types in this module.");
     }
 
     /// <summary>

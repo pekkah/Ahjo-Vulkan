@@ -24,6 +24,12 @@ public readonly record struct SlangPushConstantRange
     /// <summary>Byte offset into the program's push-constant block.</summary>
     public uint Offset { get; init; }
 
-    /// <summary>Byte size of the range.</summary>
+    /// <summary>Byte size of the range, as the shader declares it.</summary>
+    /// <remarks>
+    /// May not be a multiple of 4. The <c>Size</c> of the range
+    /// <c>SlangVulkanMapping.MapPushConstantRange</c> returns is rounded up to
+    /// one: it is the byte count for <c>vkCmdPushConstants</c>, with the bytes
+    /// past this size zeroed.
+    /// </remarks>
     public uint Size { get; init; }
 }

@@ -56,6 +56,13 @@ public sealed class SlangBufferLayout
     }
 
     /// <summary>
+    /// Why this layout must not be handed out, as the message of the
+    /// <see cref="NotSupportedException"/> the accessors throw, or
+    /// <see langword="null"/> when it is reportable.
+    /// </summary>
+    internal string? Refusal { get; init; }
+
+    /// <summary>
     /// The declaring parameter's name — the <c>ConstantBuffer</c>'s, the
     /// <c>ParameterBlock</c>'s or the push-constant block's — or
     /// <see cref="string.Empty"/> when Slang reports none.
@@ -70,10 +77,19 @@ public sealed class SlangBufferLayout
     /// is a runtime property of the allocation and not a shader fact.
     /// </summary>
     /// <remarks>
-    /// Measured: <c>RWStructuredBuffer&lt;float4&gt;</c> reports <c>16</c> and a
-    /// <c>StructuredBuffer&lt;Payload&gt;</c> of two <c>float4</c>s reports
+    /// <para>Measured: <c>RWStructuredBuffer&lt;float4&gt;</c> reports <c>16</c>
+    /// and a <c>StructuredBuffer&lt;Payload&gt;</c> of two <c>float4</c>s reports
     /// <c>32</c>. <c>0</c> when Slang reports a sentinel because the buffer ends
-    /// in a runtime-sized array; the members are exact either way.
+    /// in a runtime-sized array; the members are exact either way.</para>
+    /// <para>A push-constant block's size is as declared and may not be a
+    /// multiple of 4. The byte count for <c>vkCmdPushConstants</c> is the
+    /// <c>Size</c> of the range
+    /// <c>SlangVulkanMapping.MapPushConstantRange</c> returns, with the bytes
+    /// past this size zeroed.</para>
+    /// <para>A buffer that holds a value of an interface type has no layout here
+    /// when Slang reflection cannot report it:
+    /// <see cref="SlangReflection.TryGetBufferLayout"/> throws instead of
+    /// handing out this number.</para>
     /// </remarks>
     public uint Size { get; }
 

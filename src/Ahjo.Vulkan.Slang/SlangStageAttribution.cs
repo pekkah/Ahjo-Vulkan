@@ -18,13 +18,16 @@ namespace Ahjo.Vulkan.Slang;
 public enum SlangStageAttribution
 {
     /// <summary>
-    /// Every binding gets the union of the program's entry-point stages.
+    /// Every binding of the global scope gets the union of the program's
+    /// entry-point stages.
     /// </summary>
     /// <remarks>
-    /// Always valid, sometimes broader than necessary, compiles nothing and
-    /// cannot throw. A superset of stages in
+    /// <para>Always valid, sometimes broader than necessary, and compiles
+    /// nothing. A superset of stages in
     /// <c>VkDescriptorSetLayoutBinding.stageFlags</c> is legal Vulkan; it only
-    /// costs a little descriptor visibility.
+    /// costs a little descriptor visibility.</para>
+    /// <para>A binding an entry point declares as a <c>uniform</c> parameter has
+    /// that entry point's stage, in both modes.</para>
     /// </remarks>
     ProgramStageUnion,
 
@@ -40,9 +43,10 @@ public enum SlangStageAttribution
     /// point touches would come out as <c>ShaderStages.None</c>, which is not a
     /// usable <c>stageFlags</c> value, so such a binding falls back to the
     /// program union.</para>
-    /// <para>Push-constant ranges are unaffected: they stay the program union
-    /// in both modes, because <c>isParameterLocationUsed</c> reports push
-    /// constants as unused even when the stage provably reads them.</para>
+    /// <para>Push-constant ranges are unaffected. A global block has the program
+    /// union in both modes, because <c>isParameterLocationUsed</c> reports push
+    /// constants as unused even when the stage provably reads them; an entry
+    /// point's block has that entry point's stage in both modes.</para>
     /// </remarks>
     PerEntryPointUsage,
 }
