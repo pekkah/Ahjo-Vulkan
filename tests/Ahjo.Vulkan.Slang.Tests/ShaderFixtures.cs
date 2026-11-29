@@ -1541,8 +1541,8 @@ internal static class ShaderFixtures
     /// <summary>
     /// Four entry points over one unsized interface-typed block, one of which
     /// also assigns a larger, unconformed type to the interface. Pins that Slang
-    /// sizes the block per code generation, and that the package refuses the
-    /// entry points that then disagree (#255, design spec E11 / E19).
+    /// sizes the block per code generation, and that the package hands every
+    /// module out anyway (#286; #255, design spec E11 / E19).
     /// </summary>
     public const string DisagreeingStages = """
         interface ISurface { float4 shade(); };
@@ -1560,18 +1560,6 @@ internal static class ShaderFixtures
         [shader("vertex")] float4 untouchedVs(float3 p : POSITION) : SV_Position { return float4(p, 1.0); }
         [shader("fragment")] float4 onlyAfterFs() : SV_Target { return gParams.after; }
         """;
-
-    /// <summary>
-    /// <see cref="DisagreeingStages"/> with a block of descriptor handles
-    /// declared first and sampled by <c>onlyAfterFs</c>. Pins that the bindless
-    /// heap is reported while <c>Spirv</c> refuses entry points (#255).
-    /// </summary>
-    public static string DisagreeingStagesWithHandles { get; } =
-        "struct Handles { Texture2D.Handle t; SamplerState.Handle s; }; ParameterBlock<Handles> gH;\n"
-        + DisagreeingStages.Replace(
-            "float4 onlyAfterFs() : SV_Target { return gParams.after; }",
-            "float4 onlyAfterFs() : SV_Target { return gParams.after + gH.t.Sample(gH.s, float2(0.5)); }",
-            StringComparison.Ordinal);
 
     /// <summary>
     /// A vertex entry point that generates and a fragment entry point that
@@ -1592,10 +1580,9 @@ internal static class ShaderFixtures
     /// An interface with no <c>[anyValueSize]</c>, a small implementation and a
     /// large one. Slang sizes a value of it per code generation, from the types
     /// that reach it, so an entry point that constructs a <c>Huge</c> lays a
-    /// block out differently from one that only conforms <c>Small</c>. Pins both
-    /// the stage comparison and the nested-struct copy refusal (#255). It starts
-    /// with the interface, so that an attribute put in front of a source built
-    /// from it lands there.
+    /// block out differently from one that only conforms <c>Small</c>. Pins the
+    /// nested-struct copy refusal (#255). It starts with the interface, so that
+    /// an attribute put in front of a source built from it lands there.
     /// </summary>
     public const string SizedByUseInterface =
         "interface ISurface { float4 shade(); };\n"
@@ -1717,89 +1704,61 @@ internal static class ShaderFixtures
             + "struct Impl : ISurface { float a; float4 shade() { return float4(a); } };\n"
             + FragmentHead + ", " + parameters + ") : SV_Target { return " + expression + "; }";
 
-    // ---- The bindless heap (issue #255, design spec E13) ----
-
     /// <summary>
-    /// A compute shader over a <c>ParameterBlock</c> with the given members, used
-    /// to put descriptor handles of chosen kinds in the heap (#255).
+    /// A buffer struct holding an array sized by a specialization constant,
+    /// copied to a local and back (#255).
     /// </summary>
-    public static string HeapCompute(string fields, string body)
-        => "struct Extra { float4 v; }; struct Handles { " + fields + " }; ParameterBlock<Handles> gH; "
-            + "RWStructuredBuffer<float4> gOut; "
-            + "[shader(\"compute\")] [numthreads(1,1,1)] void computeMain(uint3 id : SV_DispatchThreadID) { " + body + " }";
-
-    /// <summary>A texture and a sampler handle: heap bindings 2 and 0.</summary>
-    public const string HeapTextureFields = "Texture2D.Handle tex; SamplerState.Handle samp;";
-
-    /// <summary>Samples through <see cref="HeapTextureFields"/>.</summary>
-    public const string HeapTextureBody = "gOut[0] += gH.tex.SampleLevel(gH.samp, float2(0.5), 0);";
-
-    private const string HeapHandlePair = "struct Handles { Texture2D.Handle t; SamplerState.Handle s; }; ";
-
-    /// <summary>
-    /// Handles in a push-constant block, in a program with no descriptor set
-    /// (#255).
-    /// </summary>
-    public const string HeapBesidePushConstantsOnly =
-        "struct Push { Texture2D.Handle t; SamplerState.Handle s; }; [[vk::push_constant]] ConstantBuffer<Push> gPush;\n"
-        + FragmentHead + ") : SV_Target { return gPush.t.Sample(gPush.s, uv); }";
-
-    /// <summary>Handles beside a block and an explicit set 5 (#255).</summary>
-    public const string HeapBesideExplicitSet =
-        HeapHandlePair + "ParameterBlock<Handles> gH; [[vk::binding(2, 5)]] Texture2D gX;\n"
-        + FragmentHead + ") : SV_Target { return gH.t.Sample(gH.s, uv) + gX.Load(int3(0)); }";
-
-    /// <summary>Handles beside two further blocks, one of them unread (#255).</summary>
-    public const string HeapBesideThreeBlocks =
-        HeapHandlePair + "ParameterBlock<Handles> gH; struct M { float4 v; }; ParameterBlock<M> gA; ParameterBlock<M> gUnread;\n"
-        + FragmentHead + ") : SV_Target { return gH.t.Sample(gH.s, uv) + gA.v; }";
-
-    /// <summary>Two stages of which only the fragment one samples (#255).</summary>
-    public const string HeapSampledInOneStage =
-        HeapHandlePair + "ParameterBlock<Handles> gH;\n"
-        + VertexHead + ") : SV_Position { return float4(p, 1.0); }\n"
-        + FragmentHead + ") : SV_Target { return gH.t.Sample(gH.s, uv); }";
-
-    /// <summary>
-    /// Handles constructed from raw bits, with no handle type in any declared
-    /// layout. The module still declares the heap (#255).
-    /// </summary>
-    public const string HeapHandleFromBits = """
-        uniform uint2 gBits;
-        uniform uint2 gSampBits;
-        RWStructuredBuffer<float4> gOut;
+    public const string SpecializationSizedArrayCopy = """
+        [vk::constant_id(0)] const int N = 4;
+        struct S { float v[N]; };
+        RWStructuredBuffer<S> buf;
         [shader("compute")] [numthreads(1,1,1)] void computeMain(uint3 id : SV_DispatchThreadID)
-        {
-            DescriptorHandle<Texture2D> t = DescriptorHandle<Texture2D>(gBits);
-            DescriptorHandle<SamplerState> s = DescriptorHandle<SamplerState>(gSampBits);
-            gOut[0] = t.SampleLevel(s, float2(0.5), 0);
-        }
+        { S s = buf[id.x]; s.v[1] = 2; buf[id.y] = s; }
         """;
 
-    /// <summary>
-    /// A resource-carrying implementation that holds handles, behind a sized
-    /// interface: the layout is reported and the heap holds what it samples
-    /// (#255).
-    /// </summary>
-    public const string HandleSurfaceModule = """
-        [anyValueSize(32)] interface ISurface { float4 shade(float3 normal, float2 uv); };
-        struct Handled : ISurface
-        {
-            float4 tint;
-            Texture2D.Handle albedo;
-            SamplerState.Handle samp;
-            float4 shade(float3 normal, float2 uv) { return tint * albedo.Sample(samp, uv) * float4(normal, 1.0); }
-        };
-        ParameterBlock<ISurface> gSurface;
-        [shader("fragment")] float4 fragmentMain(float3 normal : NORMAL, float2 uv : TEXCOORD0) : SV_Target { return gSurface.shade(normal, uv); }
-        """;
+    // ---- Two declarations on one binding (issue #255) ----
+
+    private const string SharedTypes =
+        "struct Cam { float4x4 vp; float4 eye; };\n"
+        + "struct A { float4 v; };\n"
+        + "struct B { float2 a; float2 b; float4 w; };\n"
+        + "struct Wrap<T> { T value; };\n";
 
     /// <summary>
-    /// Entry-point blocks, a texture and handles together: the heap takes a set
-    /// none of them uses (#255).
+    /// A compute program whose output sits in set 7, away from the declarations
+    /// under test.
     /// </summary>
-    public const string HeapBesideEntryPointResources =
-        "struct M { float4 v; Texture2D t; }; SamplerState gSamp;\n"
-        + FragmentHead
-        + ", uniform ParameterBlock<M> a, uniform ParameterBlock<M> b, uniform Texture2D plain, uniform Texture2D.Handle h, uniform SamplerState.Handle s) : SV_Target { return h.Sample(s, uv) + a.t.Load(int3(0)) + b.v + plain.Load(int3(0)); }";
+    public static string SharedCompute(string declarations, string body)
+        => SharedTypes + declarations + "\n[[vk::binding(0, 7)]] RWStructuredBuffer<float4> gOut;\n"
+            + "[shader(\"compute\")] [numthreads(1,1,1)] void computeMain(uint3 id : SV_DispatchThreadID) { " + body + " }\n";
+
+    /// <summary>A vertex and a fragment entry point over the same globals.</summary>
+    public static string SharedGraphics(string declarations, string vertexParameters, string vertexValue, string fragmentParameters, string fragmentValue)
+        => SharedTypes + declarations + "\n"
+            + VertexHead + vertexParameters + ") : SV_Position { return " + vertexValue + "; }\n"
+            + FragmentHead + fragmentParameters + ") : SV_Target { return " + fragmentValue + "; }\n";
+
+    // ---- Resources inside a ConstantBuffer<T> (issue #255) ----
+
+    private const string HolderTypes =
+        "struct Foo { float4 v; Texture2D t; SamplerState s; };\n"
+        + "struct Only { Texture2D t; SamplerState s; };\n"
+        + "struct N { ConstantBuffer<Foo> inner; float4 z; };\n";
+
+    /// <summary>A fragment program over a holder of resources.</summary>
+    public static string Holder(string declarations, string parameters, string expression)
+        => HolderTypes + declarations + "\n" + FragmentHead + parameters + ") : SV_Target { return " + expression + "; }\n";
+
+    /// <summary>
+    /// A push-constant block whose only member is an array sized by a
+    /// specialization constant. Its binding range owns no descriptor range.
+    /// </summary>
+    public const string SpecializationSizedPushBlock = """
+        [vk::constant_id(0)] const int N = 4;
+        struct S { float v[N]; };
+        [[vk::push_constant]] ConstantBuffer<S> pc;
+        RWStructuredBuffer<float> gOut;
+        [shader("compute")] [numthreads(1,1,1)] void computeMain(uint3 id : SV_DispatchThreadID)
+        { S s = pc; gOut[id.x] = s.v[id.y]; }
+        """;
 }

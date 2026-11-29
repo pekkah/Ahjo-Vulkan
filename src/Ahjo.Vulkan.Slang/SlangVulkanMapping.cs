@@ -265,13 +265,20 @@ public static class SlangVulkanMapping
     /// Maps one reflected Slang push-constant range to the <c>Ahjo.Vulkan</c>
     /// description type <c>Device.CreatePipelineLayout</c> takes.
     /// </summary>
+    /// <remarks>
+    /// <c>Size</c> is rounded up to a multiple of 4, which
+    /// <c>VkPushConstantRange.size</c> and <c>vkCmdPushConstants</c> require; a
+    /// reflected size need not be one. Push that many bytes, with the bytes past
+    /// the declared size zeroed.
+    /// </remarks>
     public static PushConstantRange MapPushConstantRange(this SlangPushConstantRange range)
     {
         return new PushConstantRange
         {
             Stages = range.Stages,
             Offset = range.Offset,
-            Size = range.Size
+            // VkPushConstantRange.size must be a multiple of 4.
+            Size = (range.Size + 3u) & ~3u
         };
     }
 
@@ -281,6 +288,21 @@ public static class SlangVulkanMapping
     /// suitable for <c>DescriptorSetLayoutDescription.Bindings</c>.
     /// </summary>
     /// <remarks>
+    /// <para><b>One <c>DescriptorBinding</c> per
+    /// <see cref="SlangDescriptorBinding.Slot"/></b>, in order of first
+    /// appearance; the span need not be sorted. Entries that share a binding
+    /// number must map to one <c>VkDescriptorType</c>, and no other type is
+    /// substituted for two (a texture and a sampler do not become a combined
+    /// image sampler). The result has the largest of their counts and every
+    /// stage of theirs. Its <c>Count</c> is what a descriptor pool is sized
+    /// from. <c>BindingFlags</c> is left at
+    /// <c>DescriptorBindingFlags.None</c>; a caller that adds
+    /// <c>VariableDescriptorCount</c> must not allocate fewer descriptors than a
+    /// fixed array sharing the binding declares.
+    /// <see cref="MapBinding(SlangDescriptorBinding)"/> and layouts built by hand
+    /// are not checked (#255).</para>
+    /// <para>This overload refuses a binding number that has an entry with no
+    /// count, as <see cref="MapBinding(SlangDescriptorBinding)"/> does.</para>
     /// <para><b>A binding whose count is zero is omitted</b> — a zero-length
     /// resource array (<c>Texture2D gTex[0]</c>). Slang reserves the binding
     /// number for it and emits no SPIR-V variable, and no shader code can index
@@ -289,9 +311,9 @@ public static class SlangVulkanMapping
     /// (<c>VUID-VkDescriptorSetLayoutCreateInfo-binding-00279</c> requires
     /// binding numbers to be <em>distinct</em>, not contiguous). Issue #183.</para>
     /// <para><b>The result is therefore not positionally aligned with the
-    /// <c>reflection.Bindings(i)</c> span it came from</b> — it can be shorter.
-    /// Correlate the two on
-    /// <see cref="SlangDescriptorBinding.Slot"/>, never on index.</para>
+    /// <c>reflection.Bindings(i)</c> span it came from</b> — it can be shorter,
+    /// for this reason or because entries share a binding number. Correlate the
+    /// two on <see cref="SlangDescriptorBinding.Slot"/>, never on index.</para>
     /// <para><b>The result may be empty</b> — when every binding of the set is
     /// zero-count, nothing is kept. That is the correct layout for a set whose
     /// every binding is a zero-length resource array: the emitted SPIR-V
@@ -300,28 +322,14 @@ public static class SlangVulkanMapping
     /// <c>Bindings</c> span and produces exactly that layout (issue #191).</para>
     /// </remarks>
     /// <exception cref="NotSupportedException">
-    /// A binding's Slang type has no Vulkan descriptor equivalent, or Slang
+    /// A binding's Slang type has no Vulkan descriptor equivalent; two entries
+    /// at one binding number map to different descriptor types; or Slang
     /// reported no descriptor count for one of them — see
     /// <see cref="MapBindings(ReadOnlySpan{SlangDescriptorBinding}, SlangUnboundedCapacity)"/>.
     /// </exception>
     public static DescriptorBinding[] MapBindings(this ReadOnlySpan<SlangDescriptorBinding> bindings)
     {
-        int kept = CountMappable(bindings);
-
-        var result = new DescriptorBinding[kept];
-        int n = 0;
-
-        for (int i = 0; i < bindings.Length; i++)
-        {
-            if (bindings[i].Count.IsZero)
-            {
-                continue;
-            }
-
-            result[n++] = bindings[i].MapBinding();
-        }
-
-        return result;
+        return MapSlots(bindings, capacity: null);
     }
 
     /// <summary>
@@ -330,6 +338,22 @@ public static class SlangVulkanMapping
     /// reflection could not size.
     /// </summary>
     /// <remarks>
+    /// <para><b>One <c>DescriptorBinding</c> per
+    /// <see cref="SlangDescriptorBinding.Slot"/></b>, in order of first
+    /// appearance; the span need not be sorted. Entries that share a binding
+    /// number must map to one <c>VkDescriptorType</c>, and no other type is
+    /// substituted for two (a texture and a sampler do not become a combined
+    /// image sampler). All of that is checked before
+    /// <paramref name="capacity"/> is asked about anything. The result has every
+    /// stage of the entries and the largest of their counts: for a binding
+    /// number with an unsized entry, <paramref name="capacity"/> is asked once,
+    /// about the first such entry in the span, and the count is the larger of its
+    /// answer and the largest fixed count. The returned <c>Count</c> can
+    /// therefore exceed the answer, and is what a descriptor pool is sized from.
+    /// A caller that adds <c>VariableDescriptorCount</c> must not allocate fewer
+    /// descriptors than a fixed array sharing the binding declares.
+    /// <see cref="MapBinding(SlangDescriptorBinding, uint)"/> and layouts built
+    /// by hand are not checked (#255).</para>
     /// <para><paramref name="capacity"/> is <b>not</b> called for a binding
     /// whose <see cref="SlangDescriptorBinding.Count"/> is
     /// <see cref="SlangDescriptorCountKind.Fixed"/>, so an implementation may
@@ -349,9 +373,9 @@ public static class SlangVulkanMapping
     /// was, since a zero count is <see cref="SlangDescriptorCountKind.Fixed"/>.
     /// Issue #183.</para>
     /// <para><b>The result is therefore not positionally aligned with the
-    /// <c>reflection.Bindings(i)</c> span it came from</b> — it can be shorter.
-    /// Correlate the two on
-    /// <see cref="SlangDescriptorBinding.Slot"/>, never on index.</para>
+    /// <c>reflection.Bindings(i)</c> span it came from</b> — it can be shorter,
+    /// for this reason or because entries share a binding number. Correlate the
+    /// two on <see cref="SlangDescriptorBinding.Slot"/>, never on index.</para>
     /// <para><b>The result may be empty</b> — when every binding of the set is
     /// zero-count, nothing is kept and <paramref name="capacity"/> is never
     /// asked. That is the correct layout for a set whose every binding is a
@@ -365,7 +389,8 @@ public static class SlangVulkanMapping
     /// <paramref name="capacity"/> returned zero.
     /// </exception>
     /// <exception cref="NotSupportedException">
-    /// A binding's Slang type has no Vulkan descriptor equivalent.
+    /// A binding's Slang type has no Vulkan descriptor equivalent, or two
+    /// entries at one binding number map to different descriptor types.
     /// </exception>
     public static DescriptorBinding[] MapBindings(
         this ReadOnlySpan<SlangDescriptorBinding> bindings,
@@ -373,126 +398,7 @@ public static class SlangVulkanMapping
     {
         ArgumentNullException.ThrowIfNull(capacity);
 
-        int kept = CountMappable(bindings);
-
-        var result = new DescriptorBinding[kept];
-        int n = 0;
-
-        for (int i = 0; i < bindings.Length; i++)
-        {
-            if (bindings[i].Count.IsZero)
-            {
-                continue;
-            }
-
-            result[n++] = bindings[i].Count.Kind == SlangDescriptorCountKind.Fixed
-                ? bindings[i].MapBinding()
-                : bindings[i].MapBinding(capacity(bindings[i]));
-        }
-
-        return result;
-    }
-
-    /// <summary>
-    /// Maps Slang's bindless heap — as returned by
-    /// <c>SlangReflection.TryGetBindlessHeap</c> — into a
-    /// <c>DescriptorBinding[]</c> for the descriptor set layout at
-    /// <see cref="SlangBindlessHeap.Set"/>, asking <paramref name="capacity"/>
-    /// for the descriptor count of each binding.
-    /// </summary>
-    /// <remarks>
-    /// <para>One <c>DescriptorBinding</c> per slot, ascending, with the union of
-    /// the slot's stages. <paramref name="capacity"/> is asked once per slot with
-    /// a <see cref="SlangDescriptorBinding"/> that carries the slot, the slot's
-    /// first Slang type, those stages, the name
-    /// <c>__slang_resource_heap</c> and an unbounded count.</para>
-    /// <para><b>A slot that holds more than one Vulkan descriptor type is
-    /// refused</b>, before <paramref name="capacity"/> is asked about anything.
-    /// Slang puts every non-sampler, non-combined descriptor on binding 2 and by
-    /// default assumes <c>VK_EXT_mutable_descriptor_type</c>.</para>
-    /// <para><c>BindingFlags</c> is left at <c>DescriptorBindingFlags.None</c>,
-    /// as <see cref="MapBinding(SlangDescriptorBinding, uint)"/> documents: set
-    /// the bindless flags yourself.</para>
-    /// </remarks>
-    /// <exception cref="ArgumentNullException">
-    /// <paramref name="heap"/> or <paramref name="capacity"/> is null.
-    /// </exception>
-    /// <exception cref="ArgumentOutOfRangeException">
-    /// <paramref name="capacity"/> returned zero.
-    /// </exception>
-    /// <exception cref="NotSupportedException">
-    /// A slot holds several descriptor types, or a type has no Vulkan descriptor
-    /// equivalent.
-    /// </exception>
-    public static DescriptorBinding[] MapBindings(this SlangBindlessHeap heap, SlangUnboundedCapacity capacity)
-    {
-        ArgumentNullException.ThrowIfNull(heap);
-        ArgumentNullException.ThrowIfNull(capacity);
-
-        ReadOnlySpan<SlangBindlessBinding> entries = heap.Bindings;
-
-        // Every slot is checked before capacity is asked about any: a refused
-        // heap must not leave the caller having reserved descriptors for it.
-        var slots = new List<(SlangDescriptorBinding Query, VkDescriptorType Type)>();
-        var types = new List<VkDescriptorType>();
-
-        // The entries are ordered by slot, so each slot is one contiguous run.
-        for (int i = 0; i < entries.Length;)
-        {
-            SlangBindlessBinding first = entries[i];
-            ShaderStages stages = ShaderStages.None;
-
-            types.Clear();
-
-            for (; i < entries.Length && entries[i].Slot == first.Slot; i++)
-            {
-                VkDescriptorType type = MapBindingType(entries[i].Type);
-
-                if (!types.Contains(type))
-                {
-                    types.Add(type);
-                }
-
-                stages |= entries[i].Stages;
-            }
-
-            if (types.Count > 1)
-            {
-                throw new NotSupportedException(
-                    $"Descriptor heap binding {first.Slot} (set {heap.Set}) holds {string.Join(", ", types)}. One Vulkan binding can hold several descriptor types only as VK_DESCRIPTOR_TYPE_MUTABLE_EXT (VK_EXT_mutable_descriptor_type), which Ahjo.Vulkan does not support. Build this set layout yourself, or use handles whose descriptor types do not share a binding.");
-            }
-
-            slots.Add((
-                new SlangDescriptorBinding
-                {
-                    Slot = first.Slot,
-                    Type = first.Type,
-                    Stages = stages,
-                    Name = "__slang_resource_heap",
-                    Count = SlangDescriptorCount.Unbounded,
-                },
-                types[0]));
-        }
-
-        var result = new DescriptorBinding[slots.Count];
-
-        for (int i = 0; i < slots.Count; i++)
-        {
-            (SlangDescriptorBinding query, VkDescriptorType type) = slots[i];
-            uint count = capacity(query);
-
-            ArgumentOutOfRangeException.ThrowIfZero(count, nameof(capacity));
-
-            result[i] = new DescriptorBinding
-            {
-                Slot = query.Slot,
-                Type = type,
-                Count = count,
-                Stages = query.Stages,
-            };
-        }
-
-        return result;
+        return MapSlots(bindings, capacity);
     }
 
     /// <summary>
@@ -559,21 +465,108 @@ public static class SlangVulkanMapping
     }
 
     /// <summary>
-    /// How many of <paramref name="bindings"/> produce a
-    /// <c>VkDescriptorSetLayoutBinding</c> — everything but the zero-count ones.
+    /// One <c>DescriptorBinding</c> per binding number that has a non-zero-count
+    /// entry, in order of first appearance. Entries sharing a number must map to
+    /// one descriptor type; the result has the largest count and every stage.
     /// </summary>
-    private static int CountMappable(ReadOnlySpan<SlangDescriptorBinding> bindings)
+    /// <param name="bindings">The bindings of one set.</param>
+    /// <param name="capacity">
+    /// Sizes a binding number that has an unsized entry, or
+    /// <see langword="null"/> to refuse it.
+    /// </param>
+    private static DescriptorBinding[] MapSlots(
+        ReadOnlySpan<SlangDescriptorBinding> bindings,
+        SlangUnboundedCapacity? capacity)
     {
-        int kept = 0;
+        // Every type conflict is found before capacity is asked about anything: a
+        // refused set must not leave the caller having reserved descriptors.
+        int slots = 0;
 
         for (int i = 0; i < bindings.Length; i++)
         {
-            if (!bindings[i].Count.IsZero)
+            if (bindings[i].Count.IsZero)
             {
-                kept++;
+                continue;
+            }
+
+            int first = FirstAt(bindings, bindings[i].Slot);
+
+            if (first == i)
+            {
+                slots++;
+            }
+            else if (MapBindingType(bindings[first].Type) != MapBindingType(bindings[i].Type))
+            {
+                throw new NotSupportedException(TwoTypesMessage(bindings[first], bindings[i]));
             }
         }
 
-        return kept;
+        var result = new DescriptorBinding[slots];
+        int n = 0;
+
+        for (int i = 0; i < bindings.Length; i++)
+        {
+            if (bindings[i].Count.IsZero || FirstAt(bindings, bindings[i].Slot) != i)
+            {
+                continue;
+            }
+
+            ShaderStages stages = ShaderStages.None;
+            uint count = 0;
+            SlangDescriptorBinding? unsized = null;
+
+            for (int j = i; j < bindings.Length; j++)
+            {
+                if (bindings[j].Count.IsZero || bindings[j].Slot != bindings[i].Slot)
+                {
+                    continue;
+                }
+
+                stages |= bindings[j].Stages;
+
+                if (bindings[j].Count.TryGetValue(out uint fixedCount))
+                {
+                    count = Math.Max(count, fixedCount);
+                }
+                else
+                {
+                    unsized ??= bindings[j];
+                }
+            }
+
+            if (unsized is { } open)
+            {
+                DescriptorBinding sized = capacity is null ? open.MapBinding() : open.MapBinding(capacity(open));
+
+                count = Math.Max(count, sized.Count);
+            }
+
+            result[n++] = new DescriptorBinding
+            {
+                Slot = bindings[i].Slot,
+                Type = MapBindingType(bindings[i].Type),
+                Count = count,
+                Stages = stages,
+            };
+        }
+
+        return result;
     }
+
+    /// <summary>The first non-zero-count entry at <paramref name="slot"/>.</summary>
+    private static int FirstAt(ReadOnlySpan<SlangDescriptorBinding> bindings, uint slot)
+    {
+        for (int i = 0; i < bindings.Length; i++)
+        {
+            if (!bindings[i].Count.IsZero && bindings[i].Slot == slot)
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+
+    private static string TwoTypesMessage(SlangDescriptorBinding first, SlangDescriptorBinding other)
+        => $"Descriptor binding {first.Slot} is declared with two descriptor types: '{first.Name}' ({MapBindingType(first.Type)}) and '{other.Name}' ({MapBindingType(other.Type)}). A descriptor set layout binding has one descriptor type. Give the declarations different [[vk::binding]]s, or build this set layout yourself.";
 }

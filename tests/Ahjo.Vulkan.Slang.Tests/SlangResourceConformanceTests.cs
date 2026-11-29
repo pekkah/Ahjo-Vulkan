@@ -63,7 +63,7 @@ public sealed class SlangResourceConformanceTests
 
         AssertRefusedByTheGuard(program);
 
-        // The refusal is cached: the second call throws it again.
+        // Nothing is kept on refusal: the second call generates and refuses again.
         AssertRefusedByTheGuard(program);
     }
 

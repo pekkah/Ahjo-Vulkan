@@ -63,13 +63,6 @@ public sealed class SlangBufferLayout
     internal string? Refusal { get; init; }
 
     /// <summary>
-    /// Whether the buffer holds a value of an interface type, reportable or not.
-    /// Only such a buffer can be generated with two layouts, which is what
-    /// <see cref="SlangProgram.Spirv"/> compares modules for.
-    /// </summary>
-    internal bool HoldsInterface { get; init; }
-
-    /// <summary>
     /// The declaring parameter's name — the <c>ConstantBuffer</c>'s, the
     /// <c>ParameterBlock</c>'s or the push-constant block's — or
     /// <see cref="string.Empty"/> when Slang reports none.
@@ -88,6 +81,11 @@ public sealed class SlangBufferLayout
     /// and a <c>StructuredBuffer&lt;Payload&gt;</c> of two <c>float4</c>s reports
     /// <c>32</c>. <c>0</c> when Slang reports a sentinel because the buffer ends
     /// in a runtime-sized array; the members are exact either way.</para>
+    /// <para>A push-constant block's size is as declared and may not be a
+    /// multiple of 4. The byte count for <c>vkCmdPushConstants</c> is the
+    /// <c>Size</c> of the range
+    /// <c>SlangVulkanMapping.MapPushConstantRange</c> returns, with the bytes
+    /// past this size zeroed.</para>
     /// <para>A buffer that holds a value of an interface type has no layout here
     /// when Slang reflection cannot report it:
     /// <see cref="SlangReflection.TryGetBufferLayout"/> throws instead of

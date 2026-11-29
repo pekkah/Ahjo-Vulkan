@@ -2,6 +2,11 @@ Paired with `../specs/2026-11-28-issue-255-conformance-resources-design.md`.
 
 # Issue #255: resource-carrying implementations and the gaps around them
 
+> **2026-11-29: Revision 2, at the very end (steps R1 to R13), is the only work
+> left.** It follows the review of PR #285, changes code from steps 1 to 20 and
+> the earlier revision, and is **approved**. Everything above it is the record; do
+> not run it again.
+
 Branch: `issue-255-conformance-resources` (already checked out).
 
 **Status.** Steps 1 to 18 and step 20 are **done**: they are the local WIP
@@ -1513,3 +1518,725 @@ PR description (`Closes #255`):
 The Ahjo repository is private and this one is public: keep to aggregate facts. No
 commit hashes, and no file, type or test names from it, in the PR or in any
 committed file.
+
+---
+
+# Revision 2: after the review of PR #285
+
+> **Approved by the human on 2026-11-29.** Nothing in it is open or conditional.
+> Design: spec "Revision 2", E25 to E34 and D12 to D18.
+
+Apply on top of `1182d6a`, in order. Paths without a prefix are under
+`src/Ahjo.Vulkan.Slang/`; line numbers are those of `1182d6a`. The build is
+expected to be broken between steps and is checked after R10. The code and tests
+of R1 to R10 were prototyped together (spec E33); write them from this text.
+
+**Verification limit:** only `tests/Ahjo.Vulkan.Slang.Tests`,
+`tests/Ahjo.Vulkan.Slang.Native.Tests` and scratch probes. No solution-wide build
+or test, no `tests/Ahjo.Vulkan.Tests`, no benchmarks, no AOT publish. Only the
+pinned Slang. Nothing is posted or filed upstream.
+
+## What this supersedes
+
+| Earlier step | Status after this revision |
+|---|---|
+| 2, 10 (and 10's replaced comments) | the generation pass and failure cache go (R1); `Spirv` is lazy again, and a refusal is not remembered |
+| 3 | its XML docs for `Spirv` are rewritten (R11) |
+| 11, 11R | predicate unchanged; the message is corrected (R7); tests are added (R10) |
+| 12, 12R | **withdrawn** whole (R1) |
+| 13 | unchanged, except that `HoldsInterface`, added by 12R, goes (R1) |
+| 14, 14R | unchanged in behaviour; the walk that collects bindings changes (R3 to R5) |
+| 15, 16 | **withdrawn** whole (R2) |
+| 17 | one entry removed, one added (R9) |
+| 18, 18b | the stage-comparison rows go and tests change (R10) |
+| 18c | its descriptor-type oracle moves into the test project (R10) |
+| 18d, 18R.1 to 18R.4 | **withdrawn** whole (R10) |
+| 19R | items 3 and 4 and every statement about the heap, the third check or generating every entry point are replaced by R11; the rest stands |
+| 20 | its upstream note is corrected (R12) |
+| 21R | replaced by R13, including the PR description |
+
+## R1. One entry point at a time (D14, D18)
+
+`SlangProgram.cs`:
+
+- Delete the fields `_failures` and `_layoutConflicts` with their comments, and
+  the constructor's `_failures` line.
+- Delete `GenerateAll`, `TryGetModule`, `Generate` and `FindLayoutConflicts`.
+- `Spirv(int)` again generates on demand, as on `main`: `LinkedComponent`; the two
+  range checks; if `_codeBlobs[index]` is null, in this order
+  1. `getEntryPointCode`, then `TakeDiagnostics`;
+  2. on `rc < 0 || code == null`: **first release `code` if it is not null**
+     (comment: a failing call may still hand back a blob), then throw the
+     `E50100` or the generic exception, texts unchanged;
+  3. the size check, unchanged;
+  4. the `SlangOpaqueBitcast` check, then the `SlangMismatchedCopy` check, each
+     releasing the blob and **throwing directly**; comment: "Checked before the
+     blob is cached: nothing is kept on refusal, so a later call generates and
+     refuses again.";
+  5. append the diagnostics to `_warnings`, cache the blob.
+
+  Return the span over the cached blob. No `try` / `catch`.
+
+Delete `Internal/SlangBlockLayout.cs`.
+
+`SlangBufferLayout.cs`: delete `HoldsInterface` and its XML doc.
+
+`SlangReflection.cs`: delete `ReadInterfaceSlots` with its docs; remove the
+`HoldsInterface` initializers in `BuildBufferLayout` (the local
+`holdsInterface` stays for clause 5). `WalkScopes` stays.
+
+## R2. Remove the heap API (D15)
+
+- Delete `SlangBindlessHeap.cs`, `SlangBindlessBinding.cs`,
+  `Internal/SlangDescriptorHeap.cs`.
+- `SlangReflection.cs`: delete the fields `_bindlessHeapRead` / `_bindlessHeap`,
+  `TryGetBindlessHeap` and `ReadBindlessHeap`. Class remarks: "Everything except
+  `ToJson` is computed once, eagerly, in the constructor ... That one is computed
+  on demand and cached." Replace the heap paragraph of `SetLayoutSlotCount` with:
+  "**A descriptor heap is not counted.** A program that uses `DescriptorHandle`
+  binds one more set, which reflection does not report (#287)." In `Bindings`,
+  replace the heap sentence with "The set a `DescriptorHandle` binds is not
+  included (#287)."
+- `SlangVulkanMapping.cs`: delete `MapBindings(this SlangBindlessHeap, ...)` with
+  its docs.
+- `SlangUnboundedCapacity.cs`: remarks name only the span overload again ("...
+  `SlangDescriptorCountKind.Fixed`, so an implementation may assume it is only
+  ever asked about bindings it must size.").
+
+## R3. Facts travel with the declaration (D13)
+
+`SlangReflection.cs`:
+
+- `PendingBinding` gains `nint LeafTypeLayout`, `bool IsNamed`,
+  `SlangBufferLayout? Layout`, `nint ElementType` (init-only), and
+  - `With(in BindingFacts)`: sets `Name`, `ImageFormat`, `IsSpecializable` on
+    the binding, `LeafTypeLayout`, and `IsNamed = true`;
+  - `Unnamed()`: empty name, unknown format, not specializable, no leaf,
+    `IsNamed = false`;
+  - `WithLayout()`: unchanged if `Layout` is set or there is no leaf; otherwise,
+    when the leaf's element exists and has a non-zero `UNIFORM` size, sets
+    `Layout = BuildBufferLayout(element, Binding.Name, isPushConstant: false)`
+    and `ElementType = (nint)spReflectionTypeLayout_GetType(element)`.
+- `WalkState` loses `Facts` and `BufferLayouts`. Delete
+  `AddBufferLayoutsFromBindingRangeFacts` and its call in `WalkScopes`.
+- `CollectBindingRangeFacts(SlangReflectionTypeLayout*)` returns
+  `Dictionary<(long Set, long Range), BindingFacts>` for that scope, keyed by the
+  binding range's descriptor set index and first descriptor range index. It no
+  longer takes the set, the corrections or the slot shift.
+- New `static bool TryGetFirstRange(layout, bindingRange, type, out long set, out long range)`:
+  `false` for the five skipped binding types, **for a binding range whose
+  `getBindingRangeDescriptorRangeCount` is `<= 0`** (comment: it still reports
+  indices, which are another declaration's), and for negative indices.
+- New `static BindingFacts ReadFacts(layout, bindingRange, type)`: the four facts
+  read today, `ImageFormatOf` included.
+- `Walk`: step 0 takes the scope's facts; keep a local
+  `Dictionary<(long, long), int> declared` from `(s, r)` to the index in
+  `state.Pending`, and the index of the scope's first entry. Step 1 applies
+  `With` where `facts` has `(s, r)`, records the index, then adds. The
+  synthesized block buffer (step 2) is added with
+  `Layout = BuildBufferLayout(structTypeLayout, scopeName, false)` and
+  `ElementType` from `GetType(structTypeLayout)`; `UnwrapGlobalScope`'s implicit
+  buffer likewise from `element` (keep its comment about dropped resource
+  fields).
+
+## R4. Resources inside a `ConstantBuffer<T>`, and rule 9 (D13)
+
+`SlangReflection.cs`:
+
+- Step 1b of `Walk`, after the descriptor ranges:
+  `NameNestedResources(structTypeLayout, declared, firstOfScope, state)`. For
+  each binding range of type `CONSTANT_BUFFER` that passes `TryGetFirstRange`, is
+  in `declared`, and whose leaf element is of kind `== STRUCT`
+  (`TryGetStructElement`; test equality, rule 10's reason):
+  - `set` and `slot` are those of the declared entry;
+  - if the element's `UNIFORM` size is 0 (`HasUniformData` false), replace that
+    entry with `Unnamed()` (comment: there is no buffer, and the first range is
+    already the first thing inside it);
+  - `CollectNested(element, baseOffset: 0, depth: 0, list)`, then for each
+    `(Offset, Type, Facts)` give the facts to the first entry of this scope that
+    is not `IsNamed` and has that set, `slot + Offset` and that binding type.
+- `CollectNested`: over the element's binding ranges that pass
+  `TryGetFirstRange`, `offset` = the element's
+  `getDescriptorSetDescriptorRangeIndexOffset(s, r)` (skip sentinels), `type` =
+  the element's range type. A `CONSTANT_BUFFER` range with a struct element adds
+  itself only when that element has uniform data, then recurses with
+  `baseOffset + offset`; any other range adds itself. Stop past
+  `MaxMemberDepth`.
+- `CollectSpaceCorrections`: where the record's space differs from the field's,
+  record the correction for `(s, r + k)`, `k` from 0 up to
+  `getBindingRangeDescriptorRangeCount(br)`, not only `(s, r)`. Comment: every
+  range the declaration owns in this record; a `ConstantBuffer` inside a
+  `ConstantBuffer` sits after the first.
+
+## R5. Merge (D12)
+
+`SlangReflection.cs`. The constructor, after `ApplyStages`:
+
+```csharp
+PendingBinding[] declarations = SortBySetAndSlot(state.Pending);
+
+BuildBufferLayouts(declarations, out _bufferLayoutKeys, out _bufferLayouts);
+Group(MergeIdentical(declarations), out _setIndices, out _setStarts, out _bindings);
+```
+
+- `SortBySetAndSlot`: `OrderBy(set).ThenBy(slot)`. It must be stable: walk order
+  within a slot names a merged binding. Do not use `Array.Sort`.
+- `Group(List<PendingBinding> sorted, ...)`: slicing only; the fact stamping goes.
+- `static bool SameBuffer(in PendingBinding, in PendingBinding)`: both `Layout`
+  null; or both non-null with equal `ElementType`, equal `Size`, equal
+  `Refusal is null`, and sequence-equal `Members`.
+- `MergeIdentical`: for each declaration in order, merge it into an earlier kept
+  one at the same `(set, slot)` when its count is not zero, its count kind is not
+  `Unknown`, the counts and `Type`s are equal and `SameBuffer` holds; otherwise
+  keep it. A merge ORs `Stages` and `IsSpecializable` and keeps `ImageFormat`
+  only when equal (else unknown). Name and layout stay the earlier one's. Compare
+  no `VkDescriptorType` here.
+- `BuildBufferLayouts` (calls `WithLayout` on every entry first): per
+  `(set, slot)`, consider the declarations with a non-zero count, or all of them
+  if none has one. The layout to report is the first non-null one among them; no
+  entry if there is none. If any considered declaration is not `SameBuffer` with
+  the first considered one, report instead
+  `new SlangBufferLayout(name, 0, []) { Refusal = ... }`:
+
+  ```
+  Set {set} binding {slot} is declared more than once with different buffer element types ('{a}' and '{b}'), so there is no one layout to report at this binding. SlangVulkanMapping.MapBindings still maps it when the declarations share a descriptor type; to read their layouts, give them different [[vk::binding]]s.
+  ```
+
+  `TryGetBufferLayout` needs no change.
+
+## R6. Push-constant sizes (D16)
+
+`SlangVulkanMapping.cs`, `MapPushConstantRange`:
+`Size = (range.Size + 3u) & ~3u`, with the comment "VkPushConstantRange.size must
+be a multiple of 4." `MapPushConstantRanges` already calls it.
+
+## R7. Copy check: the message only (D17)
+
+**Do not change `Internal/SlangMismatchedCopy.cs`'s predicate.** Only its type
+remarks gain one sentence: a copy between two arrays sized by one specialization
+constant is reported too; SPIR-V allows it, but the modules `v2026.22` generates
+for such arrays in buffers are invalid (spec E30).
+
+`SlangProgram.cs`, in the `OpCopyLogical` message, replace everything from "The
+known causes" up to, not including, `See \"Generated modules this package
+refuses\"` with:
+
+```
+The causes measured on this Slang version are an interface-typed value in a buffer, and an array sized by a specialization constant in a buffer. For the first: reading such a field from an element of an RWStructuredBuffer or RasterizerOrderedStructuredBuffer (use a StructuredBuffer, or a read/write buffer of the interface type itself), and such a field in a struct nested inside a constant buffer or parameter block (declare the field directly in the block's element type, or read it from a StructuredBuffer). For the second: size the array with a compile-time constant.
+```
+
+## R8. The mapper merges equal descriptor types (D12)
+
+`SlangVulkanMapping.cs`. Both `MapBindings` span overloads delegate to one
+
+```csharp
+private static DescriptorBinding[] MapSlots(
+    ReadOnlySpan<SlangDescriptorBinding> bindings,
+    SlangUnboundedCapacity? capacity);
+```
+
+`MapBindings(span)` passes `null`; `MapBindings(span, capacity)` keeps its
+`ArgumentNullException.ThrowIfNull(capacity)` first. `MapSlots`:
+
+1. **Check types, before `capacity` is asked anything.** Over the entries with a
+   non-zero count: the first one at each `Slot` counts one result element; every
+   later one at that `Slot` must have an equal `MapBindingType(Type)`, else throw
+   `NotSupportedException` naming the first and this one:
+
+   ```
+   Descriptor binding {slot} is declared with two descriptor types: '{a}' ({a VkDescriptorType}) and '{b}' ({b VkDescriptorType}). A descriptor set layout binding has one descriptor type. Give the declarations different [[vk::binding]]s, or build this set layout yourself.
+   ```
+
+   Comment: a refused set must not leave the caller having reserved descriptors.
+2. **Build one element per `Slot`**, in order of first appearance (the span need
+   not be sorted), over every non-zero-count entry at it:
+   - `Stages` OR'd;
+   - the largest of the `Fixed` counts (0 if none);
+   - if any entry's count is not `Fixed`, take the **first** such entry
+     unmodified, call `entry.MapBinding()` when `capacity` is null (which refuses
+     it as today) or `entry.MapBinding(capacity(entry))` otherwise (which keeps
+     the zero-capacity `ArgumentOutOfRangeException`), and raise the count to
+     that result's `Count` if larger. `capacity` is asked at most once per slot;
+   - `Type` = the common mapped type; `BindingFlags` left default.
+
+Zero-count entries take no part. A slot with one entry behaves as today. Compare
+no Slang types here and substitute no descriptor type (no combined image sampler,
+no mutable). Delete `CountMappable`: both its callers are the overloads that now delegate.
+`MapBinding` is unchanged.
+
+## R9. Export drift list
+
+`tests/Ahjo.Vulkan.Slang.Native.Tests/SlangExportDriftTests.cs`: remove
+`spReflection_getBindlessSpaceIndex` and its comment; add
+`spReflectionTypeLayout_getBindingRangeDescriptorRangeCount` after
+`spReflectionTypeLayout_getFieldBindingRangeOffset`, comment: "How many
+descriptor ranges a declaration owns (SlangReflection.CollectSpaceCorrections and
+TryGetFirstRange, issue #255)." No other entry loses its caller.
+
+## R10. Tests
+
+All in `tests/Ahjo.Vulkan.Slang.Tests`, driverless. Every "`None` and `Default`"
+row runs both in one test.
+
+**Delete** `SlangBindlessHeapTests.cs`, `SlangStageComparisonTests.cs`, and from
+`ShaderFixtures.cs`: `DisagreeingStagesWithHandles` and everything under "The
+bindless heap" (`HeapCompute`, `HeapTextureFields`, `HeapTextureBody`,
+`HeapHandlePair`, the `Heap*` fixtures and `HandleSurfaceModule`). Keep
+`DisagreeingStages` (reword: the package hands every module out, #286),
+`SizedByUseInterface`, `SizedByUseParams`, `ReassignedInterfaceRead` and
+`OneEntryPointCannotGenerate`.
+
+**`SpirvDecorations.cs`** (add `using Ahjo.Vulkan.Native;`):
+`public static VkDescriptorType ReadDescriptorType(ReadOnlySpan<uint> words, uint set, uint binding)`.
+Take every variable decorated with that set and binding, unwrap arrays, and
+classify the pointee: sampler, sampled image, acceleration structure; image by
+`Dim` (Buffer: texel buffers; SubpassData: input attachment) and `Sampled`
+(2 is storage); a struct is `STORAGE_BUFFER` in storage class `StorageBuffer` or
+with `BufferBlock`, else `UNIFORM_BUFFER`. Throw `InvalidOperationException`
+unless exactly one type results.
+
+**`SlangEntryPointScopeTests.cs`** (line 89-97): replace the
+`SlangDescriptorHeap` block with
+`Assert.Equal(SpirvDecorations.ReadDescriptorType(words, set, binding), SlangVulkanMapping.MapBindingType(found.Type))`;
+drop the unused `using`.
+
+**`SlangResourceConformanceTests.cs`** (line 66): replace "The refusal is
+cached: the second call throws it again." with "Nothing is kept on refusal: the
+second call generates and refuses again." The assertion stays.
+
+**`SlangGenerationTests.cs`:**
+
+- Rename `Spirv_AFailure_IsCachedAndRethrownIdentically` to
+  `Spirv_AFailure_IsThrownIdenticallyEveryTime`; comment: a second call throws
+  what the first did. Body unchanged.
+- `Spirv_AnEntryPointThatCannotGenerate_LeavesTheOthersUsable`: body unchanged;
+  drop "The first call generates every entry point" from its comment.
+- Replace `Spirv_StagesWithDifferentLayouts_AreRefused` with
+  `Spirv_StagesWithDifferentLayouts_AreHandedOut` (same two rows, the known gap,
+  #286): assert offsets 32 and 144 through `program.Spirv(...)` and that
+  `Reflection.TryGetBufferLayout(1, 0, ...)` throws `NotSupportedException`.
+  `OffsetOfSecondMember` reads `program.Spirv(entryPoint)`.
+- Class summary: no "one code generation pass", no stage comparison.
+- `MismatchedCopy_UnitCases` (the predicate does not change; these pin it): in
+  `Module(...)` add `OpSpecConstant` (50) ids 30
+  and 31 (uint, default 4), constants 32 = 2 and 33 = 3, and arrays
+  (id, element, length): 40 (3, 30), 41 (4, 30), 42 (8, 30), 43 (4, 31),
+  44 (3, 32), 45 (4, 2), 46 (4, 33), 47 (4, 32). Each case loads the second type
+  and copies it to the first:
+
+| Row | result, operand | reported |
+|---|---|---|
+| `arraysOfOneSpecializedLength` | 40, 41 | **true** |
+| `arraysOfOneConstantLength` | 44, 47 | false |
+| `arraysOfOneSpecializedLengthOtherElement` | 40, 42 | true |
+| `arraysOfTwoSpecializedLengths` | 40, 43 | true |
+| `arraysOfASpecializedAndAConstantLength` | 40, 44 | true |
+| `arraysOfEqualConstantLengths` | 44, 45 | false |
+| `arraysOfDifferentConstantLengths` | 44, 46 | true |
+
+  Comments: on the first row, `spirv-val` accepts this module and the check
+  refuses it, on purpose (spec D17, E30); on `arraysOfEqualConstantLengths`,
+  `spirv-val` rejects it and the check is more lenient.
+- New `Spirv_ACopyOfASpecializationSizedBufferArray_IsRefused(optimization)`,
+  `None` and `Default`, over `ShaderFixtures.SpecializationSizedArrayCopy`, no
+  conformance: `Spirv(0)` throws; the message contains `OpCopyLogical` and
+  `specialization constant`. **Do not read `Reflection` in this test**: Slang
+  throws from it, or ends the process, for this shape (spec E30).
+
+**`ShaderFixtures.cs`, new:**
+
+- `SpecializationSizedArrayCopy`:
+  `[vk::constant_id(0)] const int N = 4; struct S { float v[N]; }; RWStructuredBuffer<S> buf;`
+  and a compute entry point doing `S s = buf[id.x]; s.v[1] = 2; buf[id.y] = s;`.
+- `private const string SharedTypes`: `Cam { float4x4 vp; float4 eye; }`,
+  `A { float4 v; }`, `B { float2 a; float2 b; float4 w; }`,
+  `Wrap<T> { T value; }`.
+- `SharedCompute(declarations, body)`: `SharedTypes`, the declarations,
+  `[[vk::binding(0, 7)]] RWStructuredBuffer<float4> gOut;`, one compute
+  `computeMain(uint3 id : SV_DispatchThreadID)`.
+- `SharedGraphics(declarations, vertexParameters, vertexValue, fragmentParameters, fragmentValue)`
+  from `VertexHead` / `FragmentHead`.
+- `Holder(declarations, parameters, expression)`: private types
+  `Foo { float4 v; Texture2D t; SamplerState s; }`,
+  `Only { Texture2D t; SamplerState s; }`,
+  `N { ConstantBuffer<Foo> inner; float4 z; }`, then a fragment entry point from
+  `FragmentHead`.
+- `SpecializationSizedPushBlock`:
+  `[vk::constant_id(0)] const int N = 4; struct S { float v[N]; }; [[vk::push_constant]] ConstantBuffer<S> pc; RWStructuredBuffer<float> gOut;`
+  and a compute entry point doing `S s = pc; gOut[id.x] = s.v[id.y];`.
+
+**New `SlangDuplicateBindingTests.cs`.** `B00` / `B01` =
+`[[vk::binding(0, 0)]] ` / `[[vk::binding(0, 1)]] `.
+
+`Reflection_DeclarationsThatMatch_AreOneBinding(which, set, slot, name, hasLayout)`,
+`None` and `Default`, both attribution modes: exactly one binding at the slot with
+that name; `TryGetBufferLayout` returns `hasLayout` (same name); every
+`(set, binding)` of every module is reflected once with the module's descriptor
+type and that entry point's stage; `MapBindings(_ => 16)` yields distinct slots;
+for `entry*` rows `Stages` is `Vertex | Fragment`. The first row is the reviewer's
+case.
+
+| `which` | set, slot, name, layout | Program |
+|---|---|---|
+| `entryBoth` | 0, 0, `cam`, yes | both stages: `B00 uniform ConstantBuffer<Cam> cam` |
+| `entryBothOtherName` | 0, 0, `cam`, yes | the fragment one named `view` |
+| `globalAndEntry` | 1, 0, `gCam`, yes | global `B01 ConstantBuffer<Cam> gCam` used by the vertex stage; `B01 uniform ... cam` on the fragment stage |
+| `globalAndGlobal` | 1, 0, `gA`, yes | `B01` `gA`, `gB`: `ConstantBuffer<A>` |
+| `threeGlobals` | 1, 0, `gA`, yes | the same plus `B00 ConstantBuffer<A> gC` (rule 9) |
+| `textureElementTypes` | 0, 0, `t`, no | `B00` `Texture2D<float4> t[]`, `Texture2D<uint4> u[]`, `TextureCube<float4> c[]`, all used |
+| `structuredSameElement` | 0, 0, `a`, yes | two `StructuredBuffer<A>` arrays |
+| `byteBuffers` | 0, 0, `a`, no | two `ByteAddressBuffer` arrays |
+| `typedElementTypes` | 0, 0, `a`, no | `Buffer<float4> a[]`, `Buffer<uint4> b[]` |
+| `genericSameArguments` | 1, 0, `a`, yes | two `ConstantBuffer<Wrap<float4>>` |
+| `entryBlocks` | 1, 0, `m`, yes | both stages: `B01 uniform ParameterBlock<M> m`, `M { float4 v; Texture2D t; }` |
+| `entryBlocks` | 1, 1, `t`, no | the same |
+
+`Reflection_MergedImages_KeepOnlyAnAgreedFormat`: two `RWTexture2D<float4>`
+arrays at `B00` with `image_format` (`r32f`, `rgba16f`) gives unknown; twice
+`rgba16f` keeps it.
+
+Every theory below first asserts, through a helper
+`AssertShared(reflection, set, names, layout)`, that the entries at slot 0 carry
+`names` in order and that `TryGetBufferLayout(set, 0)` throws containing
+"different buffer element types" (`refused`), reports under the first name
+(`reported`), or returns `false` (`none`).
+
+| `which` | Declarations at one binding |
+|---|---|
+| `otherStructs` | `ConstantBuffer<A>`, `<B>`, named `gA`, `gB` |
+| `entryOtherStructs` | entry-point `ConstantBuffer<A> a` / `<B> b` on two stages |
+| `globalAndEntryTexture` | global `ConstantBuffer<Cam> gCam`, fragment `uniform Texture2D t` |
+| `twinStructs` | `ConstantBuffer<A> a`, `ConstantBuffer<C> c`, `struct C { float4 v; }` |
+| `genericOtherArguments` | `ConstantBuffer<Wrap<float4>> a`, `<Wrap<uint4>> b` |
+| `structuredElementTypes` | `StructuredBuffer<A> a[]`, `<B> b[]` |
+| `scalarElementTypes` | `StructuredBuffer<float4> a[]`, `<uint4> b[]` |
+| `byteAndStructured` | `ByteAddressBuffer a[]`, `StructuredBuffer<A> b[]` |
+| `dataLayouts` | `ConstantBuffer<P> x`, `ConstantBuffer<P, ScalarDataLayout> y`, `P { float a; float3 b; float c; }` |
+| `readAndReadWrite` | `StructuredBuffer<A> a[]`, `RWStructuredBuffer<A> b[]` |
+| `arrayCounts` | `ConstantBuffer<A> a[2]`, `b[3]` |
+| `textureAndSampler` | `Texture2D t`, `SamplerState s` |
+| `textureAndImage` | `Texture2D t`, `RWTexture2D r` |
+| `textureCounts` | `Texture2D a[4]`, `b[]` |
+| `twoKernels` | `RWStructuredBuffer<A> a`, `<B> b`; compute `first` writes `a`, `second` writes `b` |
+
+`MapBindings_DeclarationsOfOneDescriptorType_AreOneBinding(which, set, names, layout, type, count)`:
+`MapBindings(_ => 16)` yields exactly one element at slot 0 with `type`, `count`,
+the OR of the entries' `Stages`, and default `BindingFlags`.
+
+| `which` | set, names, layout | type, count |
+|---|---|---|
+| `otherStructs` | 1, `gA gB`, refused | `UNIFORM_BUFFER`, 1 |
+| `entryOtherStructs` | 0, `a b`, refused | `UNIFORM_BUFFER`, 1 |
+| `twinStructs` | 1, `a c`, refused | `UNIFORM_BUFFER`, 1 |
+| `genericOtherArguments` | 1, `a b`, refused | `UNIFORM_BUFFER`, 1 |
+| `structuredElementTypes` | 0, `a b`, refused | `STORAGE_BUFFER`, 16 |
+| `scalarElementTypes` | 0, `a b`, refused | `STORAGE_BUFFER`, 16 |
+| `byteAndStructured` | 0, `a b`, refused | `STORAGE_BUFFER`, 16 |
+| `dataLayouts` | 1, `x y`, refused | `UNIFORM_BUFFER`, 1 |
+| `readAndReadWrite` | 0, `a b`, reported | `STORAGE_BUFFER`, 16 |
+| `arrayCounts` | 1, `a b`, reported | `UNIFORM_BUFFER`, 3 |
+| `textureCounts` | 0, `a b`, none | `SAMPLED_IMAGE`, 16 |
+| `twoKernels` | 0, `a b`, refused | `STORAGE_BUFFER`, 1 |
+
+`MapBindings_SameNamedStructsFromTwoModules_AreOneBinding`: two modules loaded
+into one session, each with its own `struct Cam { float4 eye; }`; `vertexMain`
+and `fragmentMain` take `[[vk::binding(0, 0)]] uniform ConstantBuffer<Cam>` named
+`cam` and `view`; compose `[vertex module, fragment module, vertex entry,
+fragment entry]` with `session.CreateProgram()`. `AssertShared(..., 0, "cam view",
+refused)`; `MapBindings()` gives one `UNIFORM_BUFFER` with `Vertex | Fragment`.
+
+`MapBindings_DeclarationsOfTwoDescriptorTypes_AreRefused(which, set, names, layout, first, second)`:
+both overloads throw the same message, containing both quoted names and both
+`VK_DESCRIPTOR_TYPE_*` names, with `capacity` never called.
+
+| `which` | set, names, layout | types |
+|---|---|---|
+| `globalAndEntryTexture` | 1, `gCam t`, refused | `UNIFORM_BUFFER`, `SAMPLED_IMAGE` |
+| `textureAndSampler` | 0, `t s`, none | `SAMPLED_IMAGE`, `SAMPLER` |
+| `textureAndImage` | 0, `t r`, none | `SAMPLED_IMAGE`, `STORAGE_IMAGE` |
+
+Hand-built entries, helper `Entries(counts)`: one `SLANG_BINDING_TYPE_TEXTURE`
+entry per token, all at slot 0, named `b0`, `b1`, ..., with stages Vertex,
+Fragment, Compute in turn; a number is `Fixed`, `u` `Unbounded`, `?` `Unknown`.
+
+- `MapBindings_ASharedBinding_TakesTheLargestCount(counts, capacity, expected, asked)`:
+  one element with count `expected`, `capacity` asked exactly about `asked`
+  (names, space separated), stages the OR of the non-zero entries'. Rows:
+  `("4 u", 2, 4, "b1")`, `("4 u", 9, 9, "b1")`, `("u 4", 9, 9, "b0")`,
+  `("u u", 7, 7, "b0")`, `("u ?", 7, 7, "b0")`, `("? 3 u", 2, 3, "b0")`,
+  `("2 5 3", 0, 5, "")`, `("0 u", 6, 6, "b1")`, `("0 3", 0, 3, "")`.
+- `MapBindings_ASharedBindingWithAnUnsizedEntry_NeedsACapacity`: `"4 u"` without
+  a capacity throws; the message contains `'b1'` and `unbounded`.
+- `MapBindings_ACapacityOfZero_IsRefused`: `"4 u"`, capacity 0:
+  `ArgumentOutOfRangeException`.
+- `MapBindings_AnUnsortedSpan_IsGroupedByBinding`: entries (slot 3, count 1,
+  `RAW_BUFFER`, Vertex), (slot 1, 2, `RAW_BUFFER`, Fragment), (slot 3, 6,
+  `MUTABLE_RAW_BUFFER`, Fragment) map to slots `[3, 1]` with counts `[6, 2]`,
+  slot 3 with `Vertex | Fragment`. Then (slot 0, unbounded, raw), (slot 1, 1,
+  raw), (slot 1, 1, `SAMPLER`) throws with `capacity` never called.
+
+`Reflection_AZeroLengthArray_DoesNotConflict`: `B01 Texture2D z[0]` and
+`B01 ConstantBuffer<A> o`: two entries `z`, `o`; `MapBindings` returns one; the
+layout at (1, 0) is `o`.
+
+**New `SlangConstantBufferResourceTests.cs`.**
+
+`Reflection_ResourcesInsideAConstantBuffer_AreReportedWhereTheyAreEmitted(which, expected)`,
+`None` and `Default`: the multiset of `name set binding` over all bindings equals
+`expected`; every binding the module declares is reflected once under the
+`OpName`'s last dotted part with the module's descriptor type. `Use` =
+`cb.v + cb.t.Sample(cb.s, uv)`, `UseN` =
+`n.z + n.inner.v + n.inner.t.Sample(n.inner.s, uv)`, `At3` =
+`[[vk::binding(0, 3)]]`, `Globals` = `Texture2D g0; Texture2D g1;`, also read by
+the expression.
+
+| `which` | Program | `expected` |
+|---|---|---|
+| `global` | `ConstantBuffer<Foo> cb` | `cb 0 0;t 0 1;s 0 2` |
+| `entry` | the same as a `uniform` parameter | `cb 0 0;t 0 1;s 0 2` |
+| `globalResourcesOnly` | `ConstantBuffer<Only> cb` | `t 0 0;s 0 1` |
+| `entryResourcesOnly` | as a parameter | `t 0 0;s 0 1` |
+| `entryAfterGlobals` | `Globals`, parameter `ConstantBuffer<Foo> cb` | `g0 0 0;g1 0 1;cb 0 2;t 0 3;s 0 4` |
+| `entryResourcesOnlyAfterGlobals` | `Globals`, parameter `ConstantBuffer<Only> cb` | `g0 0 0;g1 0 1;t 0 2;s 0 3` |
+| `entryBlock` | `Globals`, parameter `ParameterBlock<Q> pq`, `Q { float4 q; ConstantBuffer<Foo> inner; }` | `g0 0 0;g1 0 1;pq 1 0;inner 1 1;t 1 2;s 1 3` |
+| `resourcesOnlyNested` | `ConstantBuffer<O2> k`, `O2 { Only o; ConstantBuffer<Only> c; }` | `t 0 0;s 0 1;t 0 2;s 0 3` |
+| `nested` | `ConstantBuffer<N> n` | `n 0 0;inner 0 1;t 0 2;s 0 3` |
+| `nestedInASet` | `At3 ConstantBuffer<N> n` | `n 3 0;inner 3 1;t 3 2;s 3 3` |
+| `nestedInASetOnAnEntryPoint` | as a parameter | the same |
+| `nestedInASetInAStruct` | `Bd { Texture2D q; ConstantBuffer<N> n; }`, `At3 Bd bd` | `q 3 0;n 3 1;inner 3 2;t 3 3;s 3 4` |
+| `nestedInASetArray` | `At3 ConstantBuffer<N> n[2]`, using both elements | `n 3 0;inner 3 1;t 3 2;s 3 3` |
+| `nestedInASetTwice` | `Two { ConstantBuffer<Foo> i; ConstantBuffer<Foo> j; }`, `At3 ConstantBuffer<Two> n` | `i 3 0;t 3 1;s 3 2;j 3 3;t 3 4;s 3 5` |
+| `nestedInASetDeep` | `M { ConstantBuffer<Foo> inner; float4 y; }`, `D { ConstantBuffer<M> mid; float4 z; }`, `At3 ConstantBuffer<D> n` | `n 3 0;mid 3 1;inner 3 2;t 3 3;s 3 4` |
+| `nestedInASetBlock` | `Q { float4 q; ConstantBuffer<N> n; }`, `At3 ParameterBlock<Q> pq` | `pq 3 0;n 3 1;inner 3 2;t 3 3;s 3 4` |
+| `nestedInASetBesideTheSameSlot` | `nestedInASet` plus `[[vk::binding(1, 0)]] ConstantBuffer<Foo> real` | `n 3 0;inner 3 1;t 3 2;s 3 3;real 0 1;t 0 2;s 0 3` |
+| `nestedInTwoSets` | `At3 ... a`, `[[vk::binding(0, 4)]] ... b` (both `ConstantBuffer<N>`), and `real` | `a 3 0;inner 3 1;t 3 2;s 3 3;b 4 0;inner 4 1;t 4 2;s 4 3;real 0 1;t 0 2;s 0 3` |
+| `nestedInASetBesideAPushBlock` | `At3 ... n`, a push block, `ConstantBuffer<Foo> other` | `n 3 0;inner 3 1;t 3 2;s 3 3;other 0 0;t 0 1;s 0 2` |
+| `mixedInASet` | `M { Texture2D a; float4 v; ConstantBuffer<Foo> inner; SamplerState z[3]; RWTexture2D<float4> w; }`, `[[vk::binding(4, 2)]] ConstantBuffer<M> m` | `m 2 4;a 2 5;inner 2 6;t 2 7;s 2 8;z 2 9;w 2 10` |
+
+Further tests in the same class:
+
+- `Reflection_ABufferInsideABuffer_HasALayout`: `nestedInASet`,
+  `TryGetBufferLayout(3, 1)` is `inner`, size 16.
+- `Reflection_AnImageInsideABuffer_KeepsItsFormat`:
+  `I { float4 v; [[vk::image_format("r32f")]] RWTexture2D<float> img; }` in a
+  `ConstantBuffer<I>`; `img` reports `r32f`.
+- `Reflection_ABufferWithNoDescriptor_NamesNothingElse`:
+  `SpecializationSizedPushBlock`; set 0 holds exactly `gOut`.
+- `MapPushConstantRange_RoundsTheSizeUpToAMultipleOfFour(declarations, parameters, expression, reflected, mapped)`:
+  range and layout sizes equal `reflected`; both mapper methods give `mapped`.
+  Rows: global push block of three `uint8_t` (3, 4); parameter
+  `uniform uint16_t k` (2, 4); `uniform float f` (4, 4).
+
+## R11. Documentation
+
+XML docs:
+
+- `SlangProgram.cs`: type remarks, `Spirv` "also refuses two shapes of invalid
+  SPIR-V ... see its remarks (#255)". `Warnings`: "Grows as code is generated:
+  each entry point's first successful `Spirv` call appends what the backend
+  said. A failure never lands here". `Spirv`: code is generated once per index
+  and cached on success; a failed or refused entry point is generated again and
+  throws the same way; **two** checks (delete the third bullet); add "Entry
+  points of one program can be generated with different layouts for an interface
+  block with no `[anyValueSize(N)]`; both are handed out (#286)." Exception text:
+  drop the disagreement clause.
+- `SlangDescriptorBinding.Name`: resources inside a `ConstantBuffer<T>` are named
+  by their field; a binding merged from several declarations takes the first's, in
+  the order of D12. `Stages`: the union for a merged binding. `ImageFormat`:
+  unknown when merged declarations disagree.
+- `SlangReflection.Bindings`: matching declarations are one entry; others are
+  separate entries with one `Slot`, which `MapBindings` merges or refuses.
+  `TryGetBufferLayout`: add the second `NotSupportedException` cause.
+- `SlangVulkanMapping.MapBindings`, both overloads: one binding per `Slot`
+  (the R8 rules: type, largest count, stages, one capacity question about the
+  first unsized entry, the returned `Count` is what a pool is sized from, no
+  `BindingFlags`, and a variable descriptor count must not be below a fixed
+  array sharing the binding); the result can be shorter than the span; add the
+  type refusal to `<exception>`; `MapBinding` and hand-built layouts are not
+  checked. `MapPushConstantRange`: rounds up; push that many bytes.
+- `SlangUnboundedCapacity` remarks: for a binding number declared more than
+  once it is asked once, about the first unsized declaration.
+- `SlangReflection.TryGetPushConstantLayout` (remarks), `PushConstantRanges`,
+  `SlangPushConstantRange.Size`, `SlangBufferLayout.Size`: both sizes are as
+  declared and may not be a multiple of 4; the mapped range's `Size` is the byte
+  count for `vkCmdPushConstants`, with the tail zeroed. Remove the claim that the
+  reflected sizes are the bytes to push.
+
+`README.md`:
+
+1. "Generated modules this package refuses": **two** checks, four table rows
+   (cast; the two interface copy causes; a copy of a buffer array sized by a
+   specialization constant, "size the array with a compile-time constant");
+   delete the disagreement row, "What the third check compares" and "The first
+   `Spirv` call generates every entry point".
+2. In its place, "**Not detected: layouts that differ between entry points.**"
+   Without `[anyValueSize(N)]` each entry point sizes an interface value itself,
+   so two can read one buffer two ways; nothing reports it (#286); declare the
+   attribute.
+3. "**Known to crash or hang the compiler**", all on `v2026.22`: a zero-argument
+   `abort()`; an entry-point `uniform` array of an interface; a write of an
+   interface field through a pointer (hangs, linux-x64); **reading an element of
+   an array of an interface (`IFoo two[2]`) held in an element of a read-only
+   `StructuredBuffer`** (crashes `Spirv`); a specialization-constant-sized array
+   in a buffer (`Reflection` throws on win-x64 and ends the process on linux-x64;
+   some such shapes fail in `Link`). Say that `PerEntryPointUsage` reflection
+   generates every entry point.
+4. "Known to produce invalid SPIR-V that is handed out": add reads of a
+   specialization-sized buffer array that copy no struct of arrays logically (an
+   element read, a whole-struct load), and two `ParameterBlock`s bound to one
+   explicit set.
+5. "Resource-carrying implementations": delete the descriptor-handle alternative.
+6. "Reflection-driven layouts": replace the heap sentences with: "**Descriptor
+   handles are not reflected.** A program that uses `DescriptorHandle` binds a set
+   that Slang chooses. `Bindings`, `DescriptorSetCount` and `SetLayoutSlotCount`
+   do not include it, so a pipeline layout built from reflection is missing it;
+   this package does not report that set (#287)." Delete the section "Descriptor
+   handles (the bindless heap)" and every link to it. After the sample, add the
+   push-size rule of the XML docs.
+7. New "### Two declarations on one binding" after "Three names, and which one to
+   key on": reflection's merge of identical declarations and the naming rule
+   (composition order); zero-count arrays; that `Bindings` can still list a slot
+   twice and `MapBindings` returns one binding for it when the descriptor types
+   are equal (bindless buffers of different element types, read-only with
+   read/write, different counts, compute kernels sharing a binding), with the
+   largest count and every stage; the capacity rules of R8; the refusal for two
+   types (a texture with a sampler is one: no combined image sampler is
+   substituted) and building that set by hand from `Bindings`;
+   `TryGetBufferLayout` throwing for differing buffers even where the binding
+   maps; that `MapBinding` is unchecked; and that structured data layouts are not
+   told apart (#282). In "Three names", a resource inside a `ConstantBuffer<T>`
+   is named by its field too.
+8. "Entry-point uniform parameters": two entry points declaring one resource at
+   one explicit binding give one binding with both stages.
+9. "Interface values in buffers", "Stage flags", "What reflection refuses rather
+   than guesses", "What this package does not do yet": remove statements about the
+   third check, the heap and "every entry point" except for
+   `PerEntryPointUsage`; add the binding refusal to the refusals and the heap to
+   the reflection gaps (#287).
+
+`CLAUDE.md`:
+
+1. `abort()` bullet: "`Spirv` for the entry point that reaches it crashes, and so
+   does `PerEntryPointUsage` reflection."
+2. "Resource-carrying implementations (#255)": replace "One generation pass, three
+   checks" with: `Spirv` generates the requested entry point and applies the cast
+   check, then the copy check, before caching; keep the two-family retirement
+   note, and add that the copy check also refuses a copy of a buffer array sized
+   by a specialization constant: keep the predicate (spec D17). Delete "The descriptor heap" and "The stage comparison" bullets; add one
+   bullet: the comparison was withdrawn (#286; do not reintroduce it by making one
+   entry point's generation depend on another's). "Invalid output no check
+   catches": add the E30, E31 and two-block shapes.
+3. Rule 6: facts are keyed by the declaration's `(s, r)` and travel with it; a
+   binding range owning no descriptor range is skipped, because its indices are
+   another declaration's; a `ConstantBuffer`'s contents are named from its
+   element's ranges at `buffer slot + offset`.
+4. Rule 9: the correction covers every range the declaration owns; without it a
+   nested buffer lands in set 0 and can merge with a real binding.
+5. Rule 13 keeps its number (rule 14 is referenced) and becomes: "**The set
+   `DescriptorHandle` binds is not reflected** (#287)", with one sentence that the
+   index Slang reports is reserved even when unused.
+6. "Four further constraints": add the two-descriptor-type refusal and the
+   layout refusal for differing buffers, and count again.
+7. Replace the "One more refusal was considered for #180 and deliberately not
+   added" paragraph with: "**Slot uniqueness is checked (reversing #180's OPEN-1,
+   2026-11-29).**" and the rule of D12 in four sentences: reflection merges on
+   Slang facts only; the mapper merges what is left by equal `VkDescriptorType`,
+   with the largest count, and refuses two types; never refuse in the
+   constructor; do not compare `VkDescriptorType` in reflection.
+
+Then `python tools/sync-codex.py` and `--check`. No benchmark change: nothing
+here is on a per-frame path.
+
+## R12. Upstream note (nothing is filed)
+
+- New `docs/upstream/slang-nested-struct-interface-copy.slang`:
+
+```slang
+interface IShade { float4 shade(); }
+struct Small : IShade { float a; float4 shade() { return float4(a); } }
+struct Huge : IShade { float4x4 m; float4x4 n; float4 shade() { return mul(m, n[0]); } }
+struct Params { IShade surface; float4 after; }
+struct Outer { Params p; float4 tail; }
+ConstantBuffer<Outer> gO;
+[shader("fragment")]
+float4 fragmentMain(float4 p : SV_Position) : SV_Target
+{
+    IShade s = gO.p.surface;
+    if (p.x > 0.5) { Huge h; h.m = float4x4(p, p, p, p); h.n = h.m; s = h; }
+    return s.shade();
+}
+```
+
+- `docs/upstream/slang-rwstructuredbuffer-interface-copy.md`:
+  - a section "Second family: a nested struct in a block" with the command
+    `slangc slang-nested-struct-interface-copy.slang -target spirv -profile spirv_1_5 -entry fragmentMain -stage fragment -conformance "Small:IShade=0" -o out.spv`
+    and `spirv-val --target-env vulkan1.2 out.spv`. Measured 2026-11-29 on
+    `v2026.22`, `-O0` and `-O1`: exit 0, no output, invalid (`Result Type does
+    not logically match the Operand type`), also with `ParameterBlock<Outer>`
+    (win-x64);
+    with `StructuredBuffer<Outer>` and `gO[0].p.surface`, valid. win-x64 and
+    linux-x64 hashes of the constant-buffer and structured forms are identical.
+  - the issue text pasted upstream still ends before "When to remove the check";
+    keep the new section above it.
+  - "When to remove the check": only when a **pinned** Slang emits valid modules
+    for **both** commands. Delete `Internal/SlangMismatchedCopy.cs` and its call in
+    `SlangProgram.Spirv`; in `SlangGenerationTests.cs` delete
+    `MismatchedCopy_UnitCases` with the `Module` helper,
+    `Spirv_ReadOfAnInterfaceFieldFromReadWriteMemory_IsRefused` and
+    `Spirv_AnInterfaceInANestedStructOfABlock_IsRefused`; keep
+    `Spirv_ReadOnlyOrUntouchedInterfaceMemory_Emits`,
+    `Spirv_TheAlternativesTheMessageNames_Emit` and the fixtures. If only one
+    family is fixed, keep the check.
+  - in the same section: removing the check also stops refusing copies of buffer
+    arrays sized by a specialization constant. Delete
+    `Spirv_ACopyOfASpecializationSizedBufferArray_IsRefused` (keep its fixture),
+    run that module through `spirv-val`, and if it is still invalid, move the
+    shape to the README's list of invalid output that is handed out.
+- `docs/upstream/README.md`: name both sources in the copy row.
+- Run both repros once with the staged `slangc` and confirm the results.
+
+## R13. Verify and update the PR
+
+1. `dotnet test --project tests/Ahjo.Vulkan.Slang.Tests/Ahjo.Vulkan.Slang.Tests.csproj -c Release`:
+   all pass, zero warnings, `AHJO_VULKAN_TIER` unset, no `--filter` on the final
+   run. The prototype ran 390 tests; a reference, not a target.
+2. `dotnet test --project tests/Ahjo.Vulkan.Slang.Native.Tests/Ahjo.Vulkan.Slang.Native.Tests.csproj -c Release`.
+3. `python tools/sync-codex.py --check` exits 0.
+4. Each prints nothing (over `src/Ahjo.Vulkan.Slang` and `tests`, excluding `bin`
+   and `obj`; `*.cs` and `*.md`):
+   - `TryGetBindlessHeap|SlangBindless|SlangDescriptorHeap|__slang_resource_heap|descriptor-handles-the-bindless-heap`
+   - `SlangBlockLayout|FindLayoutConflicts|ReadInterfaceSlots|HoldsInterface|GenerateAll|TryGetModule`
+   - `first [^.]*call generates|different layouts for one block|[Tt]hree checks`
+   - `deliberately not added`
+   - `[Tt]he refusal is cached|failures are cached|failure is remembered|refusal is recorded|recorded and rethrown`
+5. Both upstream repros give their stated results.
+6. **Stop and report**, changing no rule or predicate, if: a row of a new
+   theory fails; an existing test fails for a reason this plan does not name; the
+   merge or the mapper refusal hits an existing fixture; or a test run crashes or
+   hangs.
+
+PR title:
+`Slang: refuse invalid SPIR-V, reflect entry-point scopes, and merge shared bindings`
+
+PR description (`Closes #255`, update the existing one):
+
+- behaviour changes: `Spirv` throws where it returned an invalid module (two
+  shapes); declarations sharing a binding are one entry when they match;
+  `MapBindings` returns one binding per slot, with the largest count, and throws
+  for two descriptor types on one slot, where it used to return an invalid
+  layout; `TryGetBufferLayout` and the push members throw
+  where they cannot report; entry-point uniforms appear in reflection, so
+  `SetLayoutSlotCount` can grow; `PushConstantRanges` throws for more than one
+  push block; resources inside a `ConstantBuffer<T>` have names, and nested
+  buffers in an explicit set are reported in that set instead of set 0; mapped
+  push-constant sizes are rounded up to 4; no new public API;
+- not covered: layouts differing between entry points (#286) and descriptor
+  handles (#287); the README's crash and invalid-output lists; full SPIR-V
+  validation (#284);
+- downstream, aggregates only (spec E32): no shared binding in 233 linked shader
+  files, reflection output unchanged by this revision, all push sizes multiples
+  of 4, no batch-mapper call; the effects of the earlier steps stand as already
+  described (two of its tests will throw, by code reading).
+
+Keep to aggregate facts about the private consumer: no commit hashes and no file,
+type or test names from it.

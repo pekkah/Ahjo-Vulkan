@@ -1,6 +1,5 @@
 using System.Globalization;
 
-using Ahjo.Vulkan.Slang.Internal;
 using Ahjo.Vulkan.Slang.Native;
 
 using Xunit;
@@ -86,14 +85,8 @@ public sealed class SlangEntryPointScopeTests
                         $"({set}, {binding}) '{name}' is in the module and not in reflection.");
                     Assert.Equal(shortName, found.Name);
 
-                    var declared = new SortedDictionary<(uint Slot, SlangBindingType Type), ShaderStages>();
-
-                    SlangDescriptorHeap.Collect(words, set, program.EntryPoint(e).Stage, declared);
-
-                    (uint Slot, SlangBindingType Type) key = Assert.Single(declared.Keys, k => k.Slot == binding);
-
                     Assert.Equal(
-                        SlangVulkanMapping.MapBindingType(key.Type),
+                        SpirvDecorations.ReadDescriptorType(words, set, binding),
                         SlangVulkanMapping.MapBindingType(found.Type));
                 }
             }

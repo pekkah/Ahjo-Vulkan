@@ -14,6 +14,12 @@ Plan: `../plans/2026-11-28-issue-255-conformance-resources.md`
 > carry corrections. The human chose "redesign it"; the new D10 awaits
 > sign-off. Dated notes mark the places where later measurement corrects an
 > earlier statement.
+>
+> **Revised, 2026-11-29, after the review of PR #285.** See "Revision 2" near the
+> end: shared bindings are merged (D12), D6 and D10 are **withdrawn** (D14, D15),
+> and several smaller defects are fixed (D13, D16 to D18). E25 to E34 are its
+> evidence. **Approved by the human on 2026-11-29**, with the answers under
+> "Decided at sign-off".
 
 ## Problem
 
@@ -695,6 +701,19 @@ All interface-related except where said; none is detected by D1 or D11.
    point that reads it directly; an explicit push block holding an interface makes
    reflection throw a misleading message.
 
+*Added 2026-11-29 (E30, E31, E25), measured on win-x64 and, for item 8, on both
+platforms:*
+
+8. A buffer struct holding an array of an interface (`IFoo two[2]`): reading an
+   element of that array through a read-only `StructuredBuffer` **crashes inside
+   `getEntryPointCode`** (E31).
+9. A specialization-constant-sized array inside a buffer: invalid, and reading
+   reflection for it throws or aborts the process (E30). Element reads and
+   whole-struct loads are handed out; the copies that were measured are refused
+   by the D11 check.
+10. Two `ParameterBlock`s bound to one explicit set: the second block's
+    descriptors lose their decorations, so the module is invalid (E25).
+
 Each round of probing has found another family. The predicates in D1 and D11 are
 not, and cannot become, SPIR-V validation.
 
@@ -932,6 +951,9 @@ Why not:
 
 ### D6. OPEN-2: report the heap from the emitted module
 
+> **Withdrawn, 2026-11-29 (D15).** The heap API leaves PR #285 and moves to
+> #287. The text below is the record of what was designed.
+
 > **2026-11-28.** Shipped as first approved. A rework that merged the heap into
 > default reflection was proposed with D8 and dropped with it. One change from the
 > approved text: the modules come from D10's cached generation pass, not from
@@ -1023,6 +1045,10 @@ module** loses names and array counts.
 
 ### D10. OPEN-8: refuse stages that disagree
 
+> **Withdrawn, 2026-11-29 (D14).** The comparison and the forced generation of
+> every entry point leave PR #285 and move to #286. The text below is the record
+> of what was designed.
+
 *Redesigned 2026-11-28 (E23). Awaiting sign-off.*
 
 The first `Spirv` call generates every entry point. Two modules are then compared
@@ -1092,6 +1118,400 @@ field** refuses eight measured valid shapes to catch three. **Keying on
 `OpCopyLogical`** rejects hundreds of valid modules. **SPIR-V validation** is the
 only thing that would cover E20; it is the follow-up named under "Decided items".
 
+## Revision 2, 2026-11-29: after the review of PR #285
+
+Evidence in this section: Slang `v2026.22`, `spirv-val` from SPIRV-Tools
+`v2026.4` (`--target-env vulkan1.2`), probes against the PR head (`1182d6a`),
+against `main` where stated, and against a scratch copy holding the revision.
+win-x64 unless stated. Line numbers are those of `1182d6a`.
+
+### Problem (review findings)
+
+1. `Bindings` can hold two entries with one `(set, binding)`, and `MapBindings`
+   (`SlangVulkanMapping.cs:307-325`, `:370-394`) passes both on, which is an
+   invalid set layout (`VUID-VkDescriptorSetLayoutCreateInfo-binding-00279`).
+   Facts are keyed by `(set, slot)` and the last write wins
+   (`SlangReflection.cs:1397`, stamped at `:1831`), so one declaration also loses
+   its name. Buffer layouts are first-wins (`:1512-1522`), so name and layout can
+   come from different declarations.
+2. The stage comparison makes one entry point's code generation depend on all
+   others (`SlangProgram.cs:242`, `:391-450`; #286).
+3. The heap API reports a layout `Ahjo.Vulkan` usually cannot build (#287).
+4. `MapPushConstantRange` copies the reflected size
+   (`SlangVulkanMapping.cs:268-276`); the copy check refuses two arrays sharing a
+   length id unless the id is a plain constant
+   (`Internal/SlangMismatchedCopy.cs:183-189`); resources inside a
+   `ConstantBuffer<T>` are reported without a name; and a failing
+   `getEntryPointCode` that returns a blob leaks it (`SlangProgram.cs:315-337`).
+5. `docs/upstream/slang-rwstructuredbuffer-interface-copy.md` removes the copy
+   check on one of its two defect families, and omits the second family's tests.
+
+### E25. Declarations that share a binding
+
+54 programs, `None` and `Default`, on the PR head.
+
+- **Slang reports nothing** for overlapping explicit bindings. The only warnings
+  seen were unrelated.
+- Every declaration has its own binding range and its own descriptor range
+  `(s, r)`, also when the slots collide. So a declaration's facts can be attached
+  to it, and nothing needs the `(set, slot)` join.
+- `spReflectionType` pointers of the buffer element identify the type within one
+  linked program: equal for one struct reached from a global and an entry-point
+  scope, and from two modules importing it; different for two specializations of
+  one generic (both named `Wrap`), for two structs of equal layout, and for
+  same-named structs declared in two modules. Names do not identify it.
+- Layout alone does not either: `Wrap<float4>` and `Wrap<uint4>` report the same
+  members. Type alone does not: `ConstantBuffer<P>` and
+  `ConstantBuffer<P, ScalarDataLayout>` share the type and differ in layout.
+- Two `ParameterBlock`s bound to one explicit set emit invalid SPIR-V (the second
+  block's descriptors lack `DescriptorSet`), with and without resources, at both
+  levels. Entry-point blocks on one explicit set in two stages are valid.
+
+What D12 does with each shape (E34 has the validation-layer run):
+
+| Declarations at one `(set, binding)` | Reflection | `MapBindings` |
+|---|---|---|
+| one buffer type on two entry points, equal or different names; global and global; global and entry point; one imported struct from two modules; one generic with equal arguments | one entry | one binding |
+| entry-point `ParameterBlock` on an explicit set in two stages | one entry each | one binding each |
+| unbounded texture arrays of different element types or dimensions; typed buffers of different element types; combined samplers; byte-address buffers; acceleration structures; storage images of different formats | one entry | one binding |
+| structured buffers (read-only or read/write) of different element types, including `float4` and `uint4` | separate entries | one `STORAGE_BUFFER` binding |
+| `ByteAddressBuffer` and `StructuredBuffer<A>` | separate | one `STORAGE_BUFFER` |
+| `StructuredBuffer<A>` and `RWStructuredBuffer<A>` (two Slang types) | separate | one `STORAGE_BUFFER` |
+| constant buffers of different types, twin structs, generics with different arguments, one type under two data layouts, same-named structs of two modules | separate | one `UNIFORM_BUFFER` |
+| arrays of one type with different counts | separate | one binding, the larger count |
+| two compute kernels, each with its own global buffer at one binding | separate | one binding |
+| `Texture2D` and `SamplerState` (the combined-image-sampler idiom) | separate | **refused**: a combined image sampler would serve, a type neither declaration has |
+| `Texture2D` and `RWTexture2D`; a uniform buffer and a texture | separate | **refused**: no one non-mutable type exists |
+
+A descriptor set layout lists one type per binding, and the pipeline requirements
+are per shader variable: the type must match (`…-layout-07990`), the count must
+be at least the array's length (`…-layout-07991`) and the stage must be listed
+(`…-layout-07988`).
+
+On the PR head every shared slot, including each row above that D12 now maps,
+reaches `MapBindings` as two bindings, an invalid layout.
+
+### E26. Rule 9 misses a `ConstantBuffer` inside a `ConstantBuffer`
+
+On `main` and on the PR head: with `[[vk::binding(0, 3)]] ConstantBuffer<N> n;`
+and `struct N { ConstantBuffer<Foo> inner; float4 z; };`, SPIR-V puts `inner` at
+(3, 1) and reflection reports it at **(0, 1)**. The same on an entry-point
+parameter, inside a struct, in an array, at two and three levels, and in two
+sets at once. Inside a `ParameterBlock` it is right.
+
+The cause: the declaration's binding range owns several descriptor ranges of the
+space-0 record (`spReflectionTypeLayout_getBindingRangeDescriptorRangeCount`),
+and `CollectSpaceCorrections` corrects only the first
+(`SlangReflection.cs:1269-1286`). Correcting all of them matched `OpDecorate` in
+every shape.
+
+**This interacts with D12.** With `[[vk::binding(1, 0)]] ConstantBuffer<Foo> real;`
+beside `n`, the misplaced `inner` lands on `real` with the same type, count and
+element: merging would fold them and set 3 binding 1 would vanish without a
+trace. A rule-9 miss of this shape is visible today only as a duplicate. After
+D13 no measured shape produces one; an unmeasured miss would be merged silently,
+by reflection when everything matches and by `MapBindings` when only the
+descriptor type does. That is the cost of merging.
+
+### E27. Names inside a `ConstantBuffer`
+
+Wider than reported, and also on `main`:
+
+- every resource after the first, in any `ConstantBuffer<T>`, **global or
+  entry-point**, has an empty name; so has a buffer nested in it, which also has
+  no layout and no image format;
+- when `T` has no ordinary data, the first resource takes the buffer's name.
+
+The element's own binding ranges name them. Their binding offsets are relative to
+the buffer, and `buffer slot + offset` matched in every shape, including Slang's
+entry-scope shift (E18).
+
+A binding range that owns **no** descriptor range still reports `(s, r)` indices,
+which are another declaration's (a push block holding only a
+specialization-sized array). Its facts must not be read, and walking its element
+throws from Slang. The prototype first missed this and reflection began to throw
+where it had answered.
+
+### E28. What remains without the stage comparison
+
+LSP `findReferences`: `GenerateAll` has two callers (the heap reader,
+`SlangReflection.cs:577`, and `Spirv`, `SlangProgram.cs:242`) and one test
+(`SlangGenerationTests.cs:212`); `TryGetModule` has the heap reader, `Spirv`,
+`FindLayoutConflicts` and one test (`:292`). After D14 and D15 neither has a
+reason to exist.
+
+Without a failure cache, four consecutive `Spirv` calls gave identical `Message`
+and `Diagnostics` for `E50100`, `E41014`, `E99997` and `E39033`; the package's
+own refusals are covered by a test. The cache existed only for the shared pass.
+
+### E29. Push-constant sizes
+
+Reflected range and layout sizes of **2** (one `uint16_t` entry parameter) and
+**3** (three `uint8_t` members) were measured.
+`VUID-VkPushConstantRange-size-00297` and `VUID-vkCmdPushConstants-size-00369`
+both require a multiple of 4.
+
+### E30. Specialization-sized arrays and the copy check
+
+Hand-written modules, one `OpCopyLogical` between two array types. The check is
+unchanged by this revision (D17):
+
+| Length operands | `spirv-val` | Check |
+|---|---|---|
+| one spec-constant id in both | **valid** | reported (a valid module is refused) |
+| one constant id in both | valid | not reported |
+| two spec-constant ids | invalid | reported |
+| a spec constant and a constant | invalid | reported |
+| two constant ids of equal value | invalid | not reported (more lenient than `spirv-val`) |
+| two different values | invalid | reported |
+
+Shaders compiled by `v2026.22`. It omits `ArrayStride` on a specialization-sized
+array in a buffer, so these modules are invalid whether or not the copy is:
+
+| Shape | Result | `spirv-val` of the module |
+|---|---|---|
+| `RWStructuredBuffer<S>` struct copy | refused (copy) | invalid: no `ArrayStride` |
+| the same through a nested struct field | refused (copy) | invalid: no `ArrayStride` |
+| `ConstantBuffer<S>` copied to a buffer | refused (copy) | invalid: missing `DescriptorSet` |
+| read and write through a pointer | refused (copy) | invalid: access alignment |
+| element read, whole-struct load | handed out | invalid: no `ArrayStride` |
+| the array in `groupshared` and locals only | handed out | valid |
+
+The invalidity of the refused modules was read with the length-id acceptance in
+place, which let them out (a prototype of the first form of D17). That form was
+dropped at sign-off: it released those four modules and no module Slang generated
+that is valid. The hand-written one-id module is valid and **stays refused**.
+
+Reflection: for a specialization-sized array in a structured buffer,
+`spReflectionType_GetElementCount` throws. win-x64 surfaces an `SEHException`
+(also measured on `main`); **linux-x64 aborts the process** (measured on the
+prototype). An array of such a struct, or arrays sized by two constants, fail the
+same two ways inside `Link`.
+
+### E31. An array of an interface in a buffer
+
+`[anyValueSize(16)] interface IFoo`, `struct Item { IFoo two[2]; };`. Both
+platforms, `None` and `Default`; the first row also on `main` (win-x64).
+
+| Access | Result |
+|---|---|
+| `StructuredBuffer<Item>`, read an element of `two`: dynamic buffer element index (`items[id.x].two[1]`), with or without `[anyValueSize]`; constant one (`items[0].two[0]`), with it (win-x64 only) | **crash in `getEntryPointCode`** |
+| the same through `RWStructuredBuffer`, `ConstantBuffer` or `ParameterBlock` | valid |
+| `StructuredBuffer<Item>` with another member read and `two` untouched | valid |
+
+### E32. The downstream consumer (read-only, aggregates only)
+
+All 235 `.slang` files of the Ahjo engine, each as its own program: 233 link and
+reflect under the language standard it is written for; the other two do not
+compile. 633 bindings. **No `(set, binding)` is shared in any program.**
+Reflection output (names, types, counts, stages, formats, layouts, push
+ranges) is identical between the PR head and the prototype. All 185 push ranges
+are multiples of 4. Its C# calls neither batch mapper and reads reflection only
+in tests. Shaders it generates at run time are not in this corpus.
+
+### E33. The revision, prototyped in a scratch copy
+
+D12 to D18's code and tests (not the documentation text), on a copy of the PR
+head, in the approved form.
+
+| Check | Result |
+|---|---|
+| `Ahjo.Vulkan.Slang.Tests`, PR head | 371 / 371 |
+| with the revision | 390 / 390; build without warnings |
+| `Ahjo.Vulkan.Slang.Native.Tests`, drift list changed | 6 / 6 |
+| mutations of the library: no reflection merge; element type ignored; rule 9 first range only; no nested naming; no empty-range guard; no rounding; copy check accepting one length id; shared binding taking the first count, the first stages, or only the capacity; no type check | each fails at least one test |
+| probe programs of E25 to E27, linux-x64 with the pinned library | reflection and all 204 module hashes identical to win-x64 |
+| consumer corpus (E32) | identical |
+
+The mutations of the reflection walk, the empty-range guard and the rounding, the
+linux-x64 probes and the consumer corpus ran on the prototype before the mapper
+merge and the copy-message change; neither touches the reflection walk.
+
+Not prototyped or not run: all documentation and XML-doc text (the exception
+messages are prototyped); the upstream note and its second `.slang` file inside
+the repo (the source itself was run, both platforms); the blob release on a
+failing call (written, but no fixture reaches it); the test suites and the mapper
+on linux-x64; the rest of the solution, benchmarks, AOT publish.
+
+### E34. The merged layouts under the validation layer
+
+A scratch test, not part of the plan: reflect, `MapBindings`, create the set and
+pipeline layouts and the pipelines on one NVIDIA device with the installed
+Khronos validation layer.
+
+| Programs | Validation errors |
+|---|---|
+| compute: structured buffers of two element types, fixed and unbounded; byte-address with structured; read-only with read/write; two constant-buffer types; two data layouts; two array counts; two texture counts and sample types; a fixed texture array with an unbounded one, capacity below the fixed length; two kernels sharing a layout | none |
+| graphics: a vertex and a fragment structured buffer of different types, one binding | none |
+| controls: the merged binding edited to a smaller count (4 programs), another type, or one stage only | `07991`, `07990`, `07988` as expected |
+
+Pipeline creation only: nothing was written into a descriptor set or dispatched.
+
+### D12. Declarations that share a binding
+
+**Reflection merges identical declarations.** A declaration is merged into an
+earlier one at the same corrected `(set, binding)` when both have the same
+`SlangBindingType`, the same `SlangDescriptorCount` (never `Unknown`), and the
+same buffer: neither has a buffer layout, or both have the same element type
+pointer, size, members and refusal state. Stages are OR'd after attribution, in
+both modes. `IsSpecializable` is OR'd. `ImageFormat` is kept only when equal,
+else unknown. Everything else stays as separate entries, each with its own name.
+Zero-count declarations are not descriptors: they neither merge nor share
+(rule 11). Reflection compares Slang facts only; nothing in it computes a
+`VkDescriptorType`.
+
+- **The name** of a merged entry, and of its layout, is the first declaration's
+  in walk order: the global scope (its implicit buffer, its descriptors in
+  Slang's range order, which was declaration order for ordinary globals, then its
+  blocks), then the entry points in composition order. Other names are not
+  reported. Two entry-point declarations with different names therefore merge
+  under whichever entry point was composed first.
+- **`TryGetBufferLayout` throws `NotSupportedException`** at a slot whose
+  declarations do not all have the same buffer, naming two of them, **also where
+  the mapper maps the binding**; it answers when they differ only in count, and
+  returns `false` when none has a buffer.
+
+**The mapper merges equal descriptor types** (OPEN-13, option (c)). Both
+`MapBindings` overloads emit one `DescriptorBinding` per binding number, in order
+of first appearance in the span, which need not be sorted:
+
+| Question | Answer |
+|---|---|
+| which entries share | all with one `Slot` and a non-zero count; zero-count entries add no type, count or stage |
+| type | their common `MapBindingType` result. Two results refuse the set with `NotSupportedException`: sampled with storage image, texture with sampler (no combined type is substituted), uniform buffer with texture, and so on. No mutable type |
+| all counts fixed | the largest |
+| any count `Unbounded` or `Unknown`, no capacity overload | refused as a single such entry is today, naming the first |
+| any such count, capacity overload | `capacity` is asked **once**, with the first such entry unmodified; the count is the larger of the answer and the largest fixed count. A zero answer throws `ArgumentOutOfRangeException`, as today |
+| order of checks | every type conflict, in every slot, before `capacity` is asked anything |
+| stages | OR'd |
+| `BindingFlags` | none, as today |
+
+The returned `Count` can exceed what `capacity` answered, so a pool is sized from
+it. A caller that adds `VariableDescriptorCount` must not allocate fewer than a
+fixed array sharing that binding declares. `capacity` sees one of the unsized
+declarations, so a resolver keyed on `Name` answers for the first in span order
+only; Vulkan sets no minimum for an unsized array, so the layout stays valid.
+
+`MapBinding` on single entries and layouts built by hand are not checked.
+
+**What neither layer can tell apart:** `StructuredBuffer<P>` and
+`StructuredBuffer<P, ScalarDataLayout>` report one layout, because reflection
+ignores structured data layouts (#282). Two `ParameterBlock`s on one set merge
+although Slang emits invalid code for them (E20.10).
+
+**Why the mapper.** Vulkan's rule is about the descriptor type, which only the
+mapper computes, and a refusal in reflection would make a whole program, or a
+whole set, unreadable because of one slot (rule 11, #176).
+
+**This reverses the #180 decision** not to check slot uniqueness
+(`docs/design/specs/2026-08-03-issue-180-constantbuffer-space-design.md` D2;
+`src/Ahjo.Vulkan.Slang/CLAUDE.md`, "A third refusal"). Its two reasons no longer
+apply: the check is not in the constructor, and fixtures exist. Its premise, that
+no measured module produces a duplicate, was wrong (E25, E26).
+
+Why not:
+
+- **Refuse every difference** (the first form of this decision): refuses valid
+  aliasing programs, bindless buffer arrays among them (E25).
+- **Merge in reflection on type and count, ignoring the element:** still refuses
+  read-only with read/write and differing counts, and hides which buffers share
+  the slot.
+- **Throw from the constructor, `Bindings` or `TryGetSet`:** loses correct
+  bindings (#176) and the by-hand route.
+- **Substitute a combined image sampler** for a texture and a sampler: a type no
+  declaration has, with its own descriptor-write rules.
+- **Ask `capacity` for every unsized entry** and take the largest: order
+  independent, but not the approved form, and the contract is one question per
+  binding.
+- **Merge on name as well:** the reviewer's case with two names is valid.
+- **Join all names:** consumers match `Name` against resource names.
+- **Compare element type names:** generics and twins collide (E25).
+- **Compare layouts only:** merges `Wrap<float4>` with `Wrap<uint4>`.
+- **Compare `VkDescriptorType` in reflection:** puts the Vulkan interpretation
+  back in the walk.
+
+### D13. Resources inside a `ConstantBuffer<T>`
+
+Facts travel with each declaration instead of through a `(set, slot)` dictionary.
+A `ConstantBuffer`'s element binding ranges supply the facts of the descriptors
+inside it, at `buffer slot + element offset`, recursively, so they get their leaf
+field names, image formats and, for nested buffers, layouts. A binding range that
+owns no descriptor range is ignored. The rule-9 correction applies to every
+descriptor range the declaration owns (E26), which needs one new native call.
+
+The nested set fix and the global names go beyond the finding. The first is a
+precondition of D12 (E26); both are the same defect class (included, OPEN-14).
+
+Why not: **reuse the buffer's name** for its contents (two descriptors, one
+name, and not what SPIR-V or a block member is called); **dotted paths**
+(members of blocks and structs are reported by leaf name); **name only the
+entry-point case** (the global one is the same code).
+
+### D14. Remove the stage comparison and the forced generation (#286)
+
+`Spirv(i)` generates entry point `i` only, caches a success, and keeps nothing on
+failure, as on `main`, with the cast and copy checks applied before caching.
+`GenerateAll`, `TryGetModule`, the failure cache, `FindLayoutConflicts`,
+`SlangBlockLayout`, `ReadInterfaceSlots` and `HoldsInterface` go. `WalkScopes`
+stays with one caller. A crash or hang in code generation is again reached only
+by asking for that entry point (`PerEntryPointUsage` reflection still generates
+all of them).
+
+The gap is documented, and pinned by a test: entry points of one program can lay
+one unsized interface block out differently, and both are handed out. D5 still
+refuses to size such a block.
+
+Why not **keep the failure cache**: it served the shared pass, and repeating the
+call gives the same exception (E28).
+
+### D15. Remove the heap API (#287)
+
+`TryGetBindlessHeap`, `SlangBindlessHeap`, `SlangBindlessBinding`, the heap
+mapper, `SlangDescriptorHeap`, their tests and the one drift entry that loses its
+caller go. The entry-scope tests' descriptor-type oracle moves into the test
+project. The package documentation says that a program using `DescriptorHandle`
+binds a set reflection does not report, names #287, and recommends handles
+nowhere (this withdraws the handle alternative of D2 and D6).
+
+### D16. Push-constant sizes
+
+`MapPushConstantRange` rounds `Size` up to a multiple of 4, for global and entry
+blocks. `SlangPushConstantRange.Size` and `SlangBufferLayout.Size` stay as
+reflected. The documentation says to push the mapped range's size, zero-padding
+the tail, wherever it called the reflected sizes the bytes to push.
+
+Why not **round in reflection**: it would misdescribe the declared block.
+
+### D17. Copy check: the message only
+
+The predicate is unchanged. The message named interface values only, which is
+false for an array sized by a specialization constant: it now names both measured
+causes and what to do about each. The hand-written module that copies between two
+arrays of one specialization-constant id is valid and **stays refused** (E30);
+unit cases pin that and the neighbouring array shapes.
+
+Why not **accept one length id** (the first form of this decision): it released
+four invalid generated modules, and no valid generated module is known to be
+refused.
+
+### D18. Smaller corrections
+
+Release the code blob when `getEntryPointCode` fails but returns one. Document
+the new crash and invalid-output shapes (E30, E31). The upstream note's removal
+condition covers both copy families, with a second repro source, and lists every
+test to delete.
+
+### Decided at sign-off, 2026-11-29
+
+| Item | Subject | Decision |
+|---|---|---|
+| OPEN-13 | a rule that refuses every difference refuses valid aliasing programs (E25) | the mapper merges entries of one `VkDescriptorType`, with the largest count: D12 |
+| OPEN-14 | D13 fixes more than reported | include both the nested set fix and the global names |
+| item 4(b) of the review | accept two arrays with one length id | changed to the message only: D17 |
+| OPEN-15 | specialization-sized arrays in buffers abort reflection or `Link` (E30), also on `main` | documented here, no code; the coordinating session files the follow-up issue |
+
+Nothing is left open.
+
 ## Related
 
 - #282 stays out of scope and follows this issue. E11's control shows the
@@ -1108,8 +1528,17 @@ only thing that would cover E20; it is the follow-up named under "Decided items"
   from emitted) on a different path.
 - #181: precedent for a narrow guard with a `docs/upstream/` repro and a stated
   retirement condition.
+- *2026-11-29:* #286 (stage comparison) and #287 (bindless heap) take the work
+  withdrawn by D14 and D15. D12 reverses the #180 spec's D2. #282 (structured
+  data layouts) bounds what D12 can tell apart. #284 holds SPIR-V validation.
 
 ## Decided items
+
+*Superseded in part, 2026-11-29:* OPEN-2, OPEN-7/9 (D15, #287), OPEN-8 (D14,
+#286) and the handle alternative. Decided by the human on 2026-11-29: duplicate
+bindings are merged or refused; the stage comparison and the heap API leave the
+PR; the fixes of D16 to D18; then the answers under "Revision 2", "Decided at
+sign-off". Nothing is open.
 
 Every item the earlier rounds left open, as decided by the human on 2026-11-28.
 

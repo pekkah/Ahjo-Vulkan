@@ -18,6 +18,9 @@ namespace Ahjo.Vulkan.Slang.Internal;
 /// <para>The predicate is the one measured against <c>spirv-val</c> (spec E16).
 /// It is separate from <see cref="SlangOpaqueBitcast"/> on purpose: neither rule
 /// is to be widened into the other.</para>
+/// <para>A copy between two arrays sized by one specialization constant is
+/// reported too; SPIR-V allows it, but the modules <c>v2026.22</c> generates for
+/// such arrays in buffers are invalid (spec E30).</para>
 /// </remarks>
 internal static class SlangMismatchedCopy
 {

@@ -53,10 +53,6 @@ public sealed class SlangExportDriftTests
         // (SlangReflection.UnwrapGlobalScope, issue #180).
         "spReflection_getGlobalParamsVarLayout",
 
-        // The set DescriptorHandle's heap uses
-        // (SlangReflection.TryGetBindlessHeap, issue #255).
-        "spReflection_getBindlessSpaceIndex",
-
         // Composition: SlangProgramBuilder.AddTypeConformance resolves both of
         // its type names against the composite's layout before it can call
         // createTypeConformanceComponentType.
@@ -114,6 +110,11 @@ public sealed class SlangExportDriftTests
         // Which binding ranges a field owns, for the descriptor space correction
         // (SlangReflection.CollectSpaceCorrections, issue #180).
         "spReflectionTypeLayout_getFieldBindingRangeOffset",
+
+        // How many descriptor ranges a declaration owns
+        // (SlangReflection.CollectSpaceCorrections and TryGetFirstRange, issue
+        // #255).
+        "spReflectionTypeLayout_getBindingRangeDescriptorRangeCount",
 
         // Struct-typed vertex inputs: one level of recursion, locations
         // accumulating parent offset + field offset. The same two calls walk a

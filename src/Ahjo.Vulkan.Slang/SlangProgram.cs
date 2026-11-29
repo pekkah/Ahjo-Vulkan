@@ -25,8 +25,7 @@ namespace Ahjo.Vulkan.Slang;
 /// <see cref="SlangCompileRequest.TypeConformances"/> or
 /// <see cref="SlangProgramBuilder.AddTypeConformance"/>. <see cref="Spirv"/>
 /// also refuses two shapes of invalid SPIR-V that Slang <c>v2026.22</c> emits
-/// without a diagnostic, and entry points that were generated with different
-/// layouts for one block — see its remarks (#255).
+/// without a diagnostic — see its remarks (#255).
 /// <see cref="SlangStageAttribution.PerEntryPointUsage"/> reflection does not
 /// apply these checks, because it returns no code.</para>
 /// <para>Dispose this before the <see cref="SlangSession"/> it came from.</para>
@@ -36,14 +35,6 @@ public sealed unsafe class SlangProgram : IDisposable
     private readonly SlangEntryPointInfo[] _entryPoints;
     private readonly nint[] _codeBlobs;
 
-    // Per entry point, the failure that code generation ended in. An entry point
-    // with neither a blob nor a failure has not been attempted.
-    private readonly (string Message, string Diagnostics)?[] _failures;
-
-    // Per entry point, why Spirv refuses its module for disagreeing with another
-    // entry point's, or null. Computed once, on the first Spirv call that needs
-    // it; the refused module stays cached.
-    private string?[]? _layoutConflicts;
     private IComponentType* _linked;
     private string? _warnings;
     private SlangReflection? _programStageUnionReflection;
@@ -58,7 +49,6 @@ public sealed unsafe class SlangProgram : IDisposable
         {
             _entryPoints = ReadEntryPoints(linked);
             _codeBlobs = new nint[_entryPoints.Length];
-            _failures = new (string Message, string Diagnostics)?[_entryPoints.Length];
             SpecializationParameterCount = (int)linked->getSpecializationParamCount();
         }
         catch
@@ -106,10 +96,9 @@ public sealed unsafe class SlangProgram : IDisposable
     /// <see langword="null"/> when nothing was reported.
     /// </summary>
     /// <remarks>
-    /// Grows when code is generated: the first <see cref="Spirv"/> call
-    /// generates every entry point and appends whatever the backend said about
-    /// each one that succeeded. A failure never lands here — it throws
-    /// <see cref="SlangCompilationException"/>.
+    /// Grows as code is generated: each entry point's first successful
+    /// <see cref="Spirv"/> call appends what the backend said. A failure never
+    /// lands here — it throws <see cref="SlangCompilationException"/>.
     /// </remarks>
     public string? Warnings => _warnings;
 
@@ -189,19 +178,15 @@ public sealed unsafe class SlangProgram : IDisposable
     /// same contract <c>SpirvBlob.Words</c> states
     /// (<c>src/Ahjo.Vulkan/Memory/SpirvBlob.cs:37-47</c>). Copy it if it has
     /// to outlive the program.</para>
-    /// <para>The first call generates code for every entry point; modules and
-    /// failures are cached, so a repeated call returns the same span or throws
-    /// the same exception. That first call therefore adds every entry point's
-    /// warnings to <see cref="Warnings"/>, and a crash or a hang inside Slang's
-    /// code generation for any one entry point (design spec E17 of #255) can be
-    /// reached by a call for a different one.
-    /// <see cref="SlangStageAttribution.PerEntryPointUsage"/> reflection is
-    /// unchanged.</para>
+    /// <para>Code is generated once per index and cached on success, so a later
+    /// call for that entry point returns the same span. Nothing is kept for an
+    /// entry point that failed or was refused: a later call generates it again
+    /// and throws the same way.</para>
     /// <para><b>A linked program is not necessarily a compilable one.</b> An
     /// interface-typed parameter with no type conformance in the linkage links,
     /// reflects and reports its entry points, and refuses only here — see the
     /// type's remarks.</para>
-    /// <para><b>Three checks stand between a generated module and the
+    /// <para><b>Two checks stand between a generated module and the
     /// caller.</b> On <c>v2026.22</c>, Slang reports success for each of these,
     /// and this refuses it (#255):</para>
     /// <list type="bullet">
@@ -211,104 +196,32 @@ public sealed unsafe class SlangProgram : IDisposable
     /// <item><description>an <c>OpCopyLogical</c> between types that do not
     /// logically match — a read of an interface-typed field from an element of
     /// an <c>RWStructuredBuffer</c> or
-    /// <c>RasterizerOrderedStructuredBuffer</c>, or such a field in a struct
-    /// nested inside a constant buffer or parameter block;</description></item>
-    /// <item><description>two entry points whose modules lay out differently a
-    /// block that holds an interface value, at a slot where the program declares
-    /// exactly one thing. Every entry point in such a pair is refused, with
-    /// empty <c>Diagnostics</c>; the others are still handed out. Not compared:
-    /// blocks reached through a descriptor handle, slots two declarations share,
-    /// blocks holding no interface value, programs whose layout the scope walk
-    /// cannot describe, and separately linked programs.</description></item>
+    /// <c>RasterizerOrderedStructuredBuffer</c>, such a field in a struct
+    /// nested inside a constant buffer or parameter block, or a copy of a
+    /// buffer array sized by a specialization constant.</description></item>
     /// </list>
     /// <para>They are not a SPIR-V validator.
     /// <see cref="SlangStageAttribution.PerEntryPointUsage"/> reflection does
     /// not apply them, because it returns no code.</para>
+    /// <para>Entry points of one program can be generated with different layouts
+    /// for an interface block with no <c>[anyValueSize(N)]</c>; both are handed
+    /// out (#286).</para>
     /// </remarks>
     /// <exception cref="SlangCompilationException">
-    /// The backend refused to generate code for this entry point; or the module
-    /// it generated contains one of the two invalid instructions above; or this
-    /// entry point and another were generated with different layouts for one
-    /// block (#255). There is no path on which this returns an empty span
-    /// instead.
+    /// The backend refused to generate code for this entry point, or the module
+    /// it generated contains one of the two invalid instructions above (#255).
+    /// There is no path on which this returns an empty span instead.
     /// </exception>
     public ReadOnlySpan<uint> Spirv(int entryPointIndex)
     {
-        _ = LinkedComponent;
+        IComponentType* linked = LinkedComponent;
 
         ArgumentOutOfRangeException.ThrowIfNegative(entryPointIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(entryPointIndex, _entryPoints.Length);
 
-        GenerateAll();
-
-        if (_failures[entryPointIndex] is (string message, string diagnostics))
-        {
-            throw new SlangCompilationException(message, diagnostics, innerException: null);
-        }
-
-        // Compared once, after every module that can exist does: comparing only
-        // the modules asked for so far would hand out the first of a disagreeing
-        // pair, and which one that is would depend on call order.
-        _layoutConflicts ??= FindLayoutConflicts();
-
-        if (_layoutConflicts[entryPointIndex] is string conflict)
-        {
-            throw new SlangCompilationException(conflict, string.Empty, innerException: null);
-        }
-
-        _ = TryGetModule(entryPointIndex, out ReadOnlySpan<uint> words);
-
-        return words;
-    }
-
-    /// <summary>
-    /// Generates every entry point not yet attempted, in index order. A failure
-    /// is recorded per entry point and not thrown.
-    /// </summary>
-    internal void GenerateAll()
-    {
-        _ = LinkedComponent;
-
-        for (int i = 0; i < _entryPoints.Length; i++)
-        {
-            if (_codeBlobs[i] == 0 && _failures[i] is null)
-            {
-                Generate(i);
-            }
-        }
-    }
-
-    /// <summary>
-    /// The module generated for one entry point, whether or not
-    /// <see cref="Spirv"/> hands it out.
-    /// </summary>
-    /// <returns>
-    /// <see langword="false"/> for a recorded failure, or for an entry point not
-    /// yet attempted.
-    /// </returns>
-    internal bool TryGetModule(int entryPointIndex, out ReadOnlySpan<uint> words)
-    {
-        _ = LinkedComponent;
-
         var blob = (ISlangBlob*)_codeBlobs[entryPointIndex];
 
-        words = blob == null
-            ? default
-            : new ReadOnlySpan<uint>(blob->getBufferPointer(), (int)(blob->getBufferSize() / 4));
-
-        return blob != null;
-    }
-
-    /// <summary>
-    /// Generates one entry point and caches either its module or the
-    /// <see cref="SlangCompilationException"/> it ended in. Any other exception
-    /// propagates and records nothing.
-    /// </summary>
-    private void Generate(int entryPointIndex)
-    {
-        IComponentType* linked = LinkedComponent;
-
-        try
+        if (blob == null)
         {
             ISlangBlob* code = null;
             ISlangBlob* diagnostics = null;
@@ -317,6 +230,12 @@ public sealed unsafe class SlangProgram : IDisposable
 
             if (rc < 0 || code == null)
             {
+                // A failing call may still hand back a blob.
+                if (code != null)
+                {
+                    code->release();
+                }
+
                 // The one failure this package can say more about than Slang
                 // does: E50100 means an interface-typed parameter reached code
                 // generation with no implementation in the linkage, and the fix
@@ -349,8 +268,8 @@ public sealed unsafe class SlangProgram : IDisposable
             }
 
             // Slang can hand back an invalid module with a successful result
-            // code (#255). Checked before the blob is cached; the refusal is
-            // recorded and rethrown.
+            // code (#255). Checked before the blob is cached: nothing is kept on
+            // refusal, so a later call generates and refuses again.
             var words = new ReadOnlySpan<uint>(code->getBufferPointer(), (int)(size / 4));
 
             if (SlangOpaqueBitcast.TryFind(words, out uint resultId, out string produced))
@@ -368,85 +287,17 @@ public sealed unsafe class SlangProgram : IDisposable
                 code->release();
 
                 throw new SlangCompilationException(
-                    $"Slang compilation failed: getEntryPointCode({entryPointIndex}) for entry point '{_entryPoints[entryPointIndex].Name}' produced invalid SPIR-V: OpCopyLogical %{copyId} copies between types that do not logically match. The known causes involve an interface-typed value in a buffer: reading such a field from an element of an RWStructuredBuffer or RasterizerOrderedStructuredBuffer (use a StructuredBuffer, or a read/write buffer of the interface type itself), and such a field in a struct nested inside a constant buffer or parameter block (declare the field directly in the block's element type, or read it from a StructuredBuffer). See \"Generated modules this package refuses\" in the Ahjo.Vulkan.Slang README.",
+                    $"Slang compilation failed: getEntryPointCode({entryPointIndex}) for entry point '{_entryPoints[entryPointIndex].Name}' produced invalid SPIR-V: OpCopyLogical %{copyId} copies between types that do not logically match. The causes measured on this Slang version are an interface-typed value in a buffer, and an array sized by a specialization constant in a buffer. For the first: reading such a field from an element of an RWStructuredBuffer or RasterizerOrderedStructuredBuffer (use a StructuredBuffer, or a read/write buffer of the interface type itself), and such a field in a struct nested inside a constant buffer or parameter block (declare the field directly in the block's element type, or read it from a StructuredBuffer). For the second: size the array with a compile-time constant. See \"Generated modules this package refuses\" in the Ahjo.Vulkan.Slang README.",
                     text,
                     innerException: null);
             }
 
             _warnings = JoinDiagnostics(_warnings, text);
             _codeBlobs[entryPointIndex] = (nint)code;
-        }
-        catch (SlangCompilationException failure)
-        {
-            _failures[entryPointIndex] = (failure.Message, failure.Diagnostics);
-        }
-    }
-
-    /// <summary>
-    /// Compares every pair of generated modules at the slots
-    /// <see cref="SlangReflection.ReadInterfaceSlots"/> names, and returns for
-    /// each entry point in a disagreeing pair the message it is refused with. An
-    /// entry point with no module takes no part.
-    /// </summary>
-    private string?[] FindLayoutConflicts()
-    {
-        var refusals = new string?[_entryPoints.Length];
-        int modules = 0;
-
-        foreach (nint blob in _codeBlobs)
-        {
-            modules += blob != 0 ? 1 : 0;
+            blob = code;
         }
 
-        // Nothing is walked unless there is a pair to compare.
-        if (modules < 2)
-        {
-            return refusals;
-        }
-
-        HashSet<(uint Set, uint Slot)> slots;
-
-        try
-        {
-            slots = SlangReflection.ReadInterfaceSlots(this);
-        }
-        catch (NotSupportedException)
-        {
-            // A program the scope walk cannot describe is not compared.
-            return refusals;
-        }
-
-        if (slots.Count == 0)
-        {
-            return refusals;
-        }
-
-        var blocks = new Dictionary<(uint Set, uint Binding), (string Variable, Dictionary<string, (uint Offset, uint ArrayStride)> Members)>?[_entryPoints.Length];
-
-        for (int i = 0; i < _entryPoints.Length; i++)
-        {
-            blocks[i] = TryGetModule(i, out ReadOnlySpan<uint> words) ? SlangBlockLayout.Read(words, slots) : null;
-        }
-
-        for (int a = 0; a < _entryPoints.Length; a++)
-        {
-            for (int b = a + 1; b < _entryPoints.Length; b++)
-            {
-                if (blocks[a] is { } first
-                    && blocks[b] is { } second
-                    && SlangBlockLayout.FirstDifference(first, second) is { } difference)
-                {
-                    string message =
-                        $"Slang compilation failed: entry points '{_entryPoints[a].Name}' and '{_entryPoints[b].Name}' were generated with different layouts for one block: set {difference.Set} binding {difference.Binding} ('{difference.Variable}'), member '{difference.Path}' is at offset {difference.First.Offset} (array stride {difference.First.ArrayStride}) in one and {difference.Second.Offset} ({difference.Second.ArrayStride}) in the other. A pipeline using both would read the same buffer two ways. The known cause is an interface value in a buffer whose interface declares no [anyValueSize(N)]; declare it.";
-
-                    // An entry point in several conflicting pairs keeps the first.
-                    refusals[a] ??= message;
-                    refusals[b] ??= message;
-                }
-            }
-        }
-
-        return refusals;
+        return new ReadOnlySpan<uint>(blob->getBufferPointer(), (int)(blob->getBufferSize() / 4));
     }
 
     /// <summary>Releases the linked component and every cached code blob.</summary>

@@ -5,9 +5,8 @@ using Xunit;
 namespace Ahjo.Vulkan.Slang.Tests;
 
 /// <summary>
-/// Issue #255: the one code generation pass behind <c>SlangProgram.Spirv</c>, and
-/// the two checks that came with it — the mismatched <c>OpCopyLogical</c> and
-/// entry points that disagree about a block's layout.
+/// Issue #255: code generation behind <c>SlangProgram.Spirv</c>, and the check
+/// for a mismatched <c>OpCopyLogical</c> applied to each module.
 /// </summary>
 /// <remarks>
 /// Nothing here needs a Vulkan device. The shapes were measured on
@@ -20,10 +19,10 @@ public sealed class SlangGenerationTests
     public SlangGenerationTests(ITestOutputHelper output) => _output = output;
 
     /// <summary>
-    /// A failure is remembered: the second call throws what the first one did.
+    /// A second call throws what the first one did.
     /// </summary>
     [Fact]
-    public void Spirv_AFailure_IsCachedAndRethrownIdentically()
+    public void Spirv_AFailure_IsThrownIdenticallyEveryTime()
     {
         using var compiler = SlangCompiler.Create();
         using SlangSession session = compiler.CreateSession(default);
@@ -167,6 +166,13 @@ public sealed class SlangGenerationTests
     [InlineData("identicalTypes", true)]
     [InlineData("unrecordedOperand", false)]
     [InlineData("truncated", false)]
+    [InlineData("arraysOfOneSpecializedLength", true)]
+    [InlineData("arraysOfOneConstantLength", false)]
+    [InlineData("arraysOfOneSpecializedLengthOtherElement", true)]
+    [InlineData("arraysOfTwoSpecializedLengths", true)]
+    [InlineData("arraysOfASpecializedAndAConstantLength", true)]
+    [InlineData("arraysOfEqualConstantLengths", false)]
+    [InlineData("arraysOfDifferentConstantLengths", true)]
     public void MismatchedCopy_UnitCases(string which, bool reported)
     {
         const uint OpLoad = 61;
@@ -182,6 +188,16 @@ public sealed class SlangGenerationTests
             "matchingDistinctStructs" =>Module([OpLoad, 4, 10, 90], [OpCopyLogical, 3, 11, 10]),
             "identicalTypes" => Module([OpLoad, 3, 10, 90], [OpCopyLogical, 3, 11, 10]),
             "unrecordedOperand" => Module([OpCopyLogical, 3, 11, 10]),
+            // spirv-val accepts this module and the check refuses it, on
+            // purpose (spec D17, E30).
+            "arraysOfOneSpecializedLength" => Module([OpLoad, 41, 10, 90], [OpCopyLogical, 40, 11, 10]),
+            "arraysOfOneConstantLength" => Module([OpLoad, 47, 10, 90], [OpCopyLogical, 44, 11, 10]),
+            "arraysOfOneSpecializedLengthOtherElement" => Module([OpLoad, 42, 10, 90], [OpCopyLogical, 40, 11, 10]),
+            "arraysOfTwoSpecializedLengths" => Module([OpLoad, 43, 10, 90], [OpCopyLogical, 40, 11, 10]),
+            "arraysOfASpecializedAndAConstantLength" => Module([OpLoad, 44, 10, 90], [OpCopyLogical, 40, 11, 10]),
+            // spirv-val rejects this module and the check is more lenient.
+            "arraysOfEqualConstantLengths" => Module([OpLoad, 45, 10, 90], [OpCopyLogical, 44, 11, 10]),
+            "arraysOfDifferentConstantLengths" => Module([OpLoad, 46, 10, 90], [OpCopyLogical, 44, 11, 10]),
 
             // A mismatched copy whose instruction claims more words than remain.
             _ => [.. Module([OpLoad, 5, 10, 90]), (4u << 16) | OpCopyLogical, 3u],
@@ -192,14 +208,14 @@ public sealed class SlangGenerationTests
     }
 
     /// <summary>
-    /// Entry points generated with different layouts for one block are all
-    /// refused; the one that does not declare it still emits; and sizing the
-    /// interface removes the disagreement.
+    /// A known gap, pinned: entry points that lay one interface block out
+    /// differently are both handed out (#286). Reflection refuses to size the
+    /// block.
     /// </summary>
     [Theory]
     [InlineData(Slang.SlangOptimizationLevel.None)]
     [InlineData(Slang.SlangOptimizationLevel.Default)]
-    public void Spirv_StagesWithDifferentLayouts_AreRefused(Slang.SlangOptimizationLevel optimization)
+    public void Spirv_StagesWithDifferentLayouts_AreHandedOut(Slang.SlangOptimizationLevel optimization)
     {
         using var compiler = SlangCompiler.Create();
         using SlangSession session = compiler.CreateSession(new SlangSessionDescription { Optimization = optimization });
@@ -209,40 +225,35 @@ public sealed class SlangGenerationTests
             ShaderFixtures.DisagreeingStages,
             new SlangTypeConformance("Small", "ISurface"));
 
-        program.GenerateAll();
-
         Assert.Equal(32u, OffsetOfSecondMember(program, IndexOf(program, "plainFs")));
         Assert.Equal(144u, OffsetOfSecondMember(program, IndexOf(program, "constructsFs")));
-
-        foreach (string name in new[] { "plainFs", "constructsFs", "onlyAfterFs" })
-        {
-            int index = IndexOf(program, name);
-            var refused = Assert.Throws<SlangCompilationException>(() => program.Spirv(index).Length);
-
-            _output.WriteLine(refused.Message);
-
-            Assert.Contains("different layouts for one block", refused.Message, StringComparison.Ordinal);
-            Assert.Contains("member 'after'", refused.Message, StringComparison.Ordinal);
-            Assert.Empty(refused.Diagnostics);
-        }
-
-        Assert.Equal(ShaderFixtures.SpirvMagic, program.Spirv(IndexOf(program, "untouchedVs"))[0]);
-
-        using SlangProgram sized = Compile(
-            session,
-            "agreeingStages",
-            "[anyValueSize(128)]\n" + ShaderFixtures.DisagreeingStages,
-            new SlangTypeConformance("Small", "ISurface"));
-
-        for (int i = 0; i < sized.EntryPointCount; i++)
-        {
-            Assert.Equal(ShaderFixtures.SpirvMagic, sized.Spirv(i)[0]);
-        }
+        Assert.Throws<NotSupportedException>(() => program.Reflection.TryGetBufferLayout(1, 0, out _));
     }
 
     /// <summary>
-    /// The first call generates every entry point, and one that fails leaves the
-    /// others usable.
+    /// A copy of a buffer array sized by a specialization constant is refused,
+    /// and the message names that cause. Reflection is not read: Slang throws
+    /// from it, or ends the process, for this shape.
+    /// </summary>
+    [Theory]
+    [InlineData(Slang.SlangOptimizationLevel.None)]
+    [InlineData(Slang.SlangOptimizationLevel.Default)]
+    public void Spirv_ACopyOfASpecializationSizedBufferArray_IsRefused(Slang.SlangOptimizationLevel optimization)
+    {
+        using var compiler = SlangCompiler.Create();
+        using SlangSession session = compiler.CreateSession(new SlangSessionDescription { Optimization = optimization });
+        using SlangProgram program = Compile(session, "specializationArray", ShaderFixtures.SpecializationSizedArrayCopy);
+
+        var refused = Assert.Throws<SlangCompilationException>(() => program.Spirv(0).Length);
+
+        _output.WriteLine(refused.Message);
+
+        Assert.Contains("OpCopyLogical", refused.Message, StringComparison.Ordinal);
+        Assert.Contains("specialization constant", refused.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// An entry point that cannot generate leaves the others usable.
     /// </summary>
     [Fact]
     public void Spirv_AnEntryPointThatCannotGenerate_LeavesTheOthersUsable()
@@ -289,10 +300,8 @@ public sealed class SlangGenerationTests
 
     private static uint OffsetOfSecondMember(SlangProgram program, int entryPoint)
     {
-        Assert.True(program.TryGetModule(entryPoint, out ReadOnlySpan<uint> words));
-
         return Assert.Single(
-            SpirvDecorations.ReadMemberOffsets(words),
+            SpirvDecorations.ReadMemberOffsets(program.Spirv(entryPoint)),
             static m => m.StructName == "Params_std140" && m.Index == 1).Offset;
     }
 
@@ -320,6 +329,21 @@ public sealed class SlangGenerationTests
         Add(30, 8, 7);
         Add(21, 20, 32, 1); // OpTypeInt, signed
         Add(30, 21, 20);
+
+        // 30 and 31: specialization constants of one default. 32 and 33: the
+        // constants 2 and 3. Arrays 40 to 46 hold struct 3, 4 or 8.
+        Add(50, 7, 30, 4); // OpSpecConstant: type, id, default
+        Add(50, 7, 31, 4);
+        Add(43, 7, 32, 2);
+        Add(43, 7, 33, 3);
+        Add(28, 40, 3, 30);
+        Add(28, 41, 4, 30);
+        Add(28, 42, 8, 30);
+        Add(28, 43, 4, 31);
+        Add(28, 44, 3, 32);
+        Add(28, 45, 4, 2);
+        Add(28, 46, 4, 33);
+        Add(28, 47, 4, 32);
 
         foreach (uint[] instruction in instructions)
         {

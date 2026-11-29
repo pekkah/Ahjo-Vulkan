@@ -515,6 +515,15 @@ This revision does not re-open it.**
 
 ### D2 — Duplicate-slot guard in `Group` (**dropped by maintainer decision**)
 
+> **Reversed, 2026-11-29, by #255.** Two bindings at one `(set, slot)` are now
+> merged by reflection when they match; `SlangVulkanMapping.MapBindings` merges
+> the others when they share a descriptor type and refuses them when they do not
+> (`2026-11-28-issue-255-conformance-resources-design.md`, D12). The check is in
+> the mapper, not in the constructor, and has fixtures. Measured there: Slang
+> reports no diagnostic for overlapping explicit bindings, and the shape D3 was
+> believed to have removed still occurred for a `ConstantBuffer` nested in one
+> with an explicit set (E26). The text below is the record of the #180 decision.
+
 The first draft proposed throwing `NotSupportedException` from `Group` when two
 bindings shared a `(set, slot)`, as a backstop for any residual silent collision.
 **The maintainer dropped it** — it was raised as OPEN-1 precisely because it

@@ -175,7 +175,7 @@ The guard is `SlangProgram.Spirv`'s refusal, backed by
 Slang release **pinned** in `Directory.Build.props` reports `E41014` (or emits
 valid SPIR-V) for the `Textured`-only command above. In that change:
 
-- delete `Internal/SlangOpaqueBitcast.cs`, its call in `SlangProgram.Generate`
+- delete `Internal/SlangOpaqueBitcast.cs`, its call in `SlangProgram.Spirv`
   and `tests/Ahjo.Vulkan.Slang.Tests/SlangOpaqueBitcastTests.cs`;
 - update `Spirv_SingleResourceConformance_RefusesTheInvalidModule` and the
   whole `Spirv_UnreadResourceFields_AreRefusedOnlyWhenTheCastSurvives` test, in
