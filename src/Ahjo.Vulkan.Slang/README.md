@@ -137,6 +137,10 @@ attribute; see [Interface values in buffers](#interface-values-in-buffers).
 - an array sized by a specialization constant in a buffer: for one in a
   structured buffer, `Reflection` throws on win-x64 and ends the process on
   linux-x64, and some such shapes fail the same two ways in `Link`
+  ([#288](https://github.com/pekkah/Ahjo-Vulkan/issues/288));
+- a plain descriptor array sized by a specialization constant
+  (`[vk::constant_id(0)] const int N = 4; Texture2D a[N];`): `Reflection`
+  throws `SEHException` on win-x64; linux-x64 is unverified
   ([#288](https://github.com/pekkah/Ahjo-Vulkan/issues/288)).
 
 A crash or a hang in code generation is reached by the `Spirv` call for the entry
@@ -392,6 +396,8 @@ one push-constant block, or with a push layout reflection cannot report (see
 4. `MapPushConstantRanges` rounds `Size` up to one, as
 `VkPushConstantRange.size` requires: that is the byte count to give
 `vkCmdPushConstants`, with the bytes past the declared size zeroed.
+`CommandRecorder.PushConstants<T>` pushes `sizeof(T)` bytes, so pad `T` to the
+mapped `Size`.
 
 **Descriptor handles are not reflected.** A program that uses `DescriptorHandle`
 binds a set that Slang chooses. `Bindings`, `DescriptorSetCount` and
@@ -620,12 +626,21 @@ Check the bits first with `vkGetPhysicalDeviceFeatures2`; they are optional, and
 not advertise one you asked for.
 
 **2. Binding flags and an update-after-bind layout.** The mapper leaves
-`BindingFlags` at `None`, so stamp them on the heap bindings yourself:
+`BindingFlags` at `None`, so stamp them on the heap bindings yourself. The
+mapped array has one binding per slot and omits zero-length arrays, so an index
+into it is not an index into `Bindings(i)`: match the two on `Slot`.
 
 ```csharp
+var heapSlots = new HashSet<uint>();
+foreach (var binding in reflection.Bindings(i))
+{
+    if (binding.Count.IsUnbounded)
+        heapSlots.Add(binding.Slot);
+}
+
 for (int b = 0; b < bindings.Length; b++)
 {
-    if (reflection.Bindings(i)[b].Count.IsUnbounded)
+    if (heapSlots.Contains(bindings[b].Slot))
         bindings[b] = bindings[b] with
         {
             BindingFlags = DescriptorBindingFlags.UpdateAfterBind
@@ -719,6 +734,11 @@ foreach (var binding in reflection.Bindings(i))
     …
 }
 ```
+
+Declarations that differ but share a slot are separate entries in that span (see
+[Two declarations on one binding](#two-declarations-on-one-binding)), so a
+hand-built layout must emit one `DescriptorBinding` per slot; hand-built layouts
+are not checked.
 
 A set whose bindings are *all* zero-length arrays wants a descriptor set layout
 with zero bindings, so both `MapBindings` overloads return an **empty** array for

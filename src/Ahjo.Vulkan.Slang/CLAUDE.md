@@ -310,6 +310,10 @@ Design record:
   struct; an element read or whole-struct load of a buffer array sized by a
   specialization constant (no `ArrayStride`); for such an array in a structured
   buffer, reflection also throws on win-x64 and ends the process on linux-x64
+  ([#288](https://github.com/pekkah/Ahjo-Vulkan/issues/288)); for a plain
+  descriptor array sized by a specialization constant
+  (`[vk::constant_id(0)] const int N = 4; Texture2D a[N];`), reflection throws
+  `SEHException` on win-x64, linux-x64 unverified
   ([#288](https://github.com/pekkah/Ahjo-Vulkan/issues/288)); reading an element
   of an array of an interface held in a read-only `StructuredBuffer` element
   (crashes code generation); and two `ParameterBlock`s bound to one explicit set.
