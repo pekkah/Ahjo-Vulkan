@@ -1,0 +1,39 @@
+{
+  "version": "0.1.0",
+  "choices": {
+    "merge": "human merges everything",
+    "breaking_changes": "agents may make them and name them in the PR",
+    "old_workflow": "work-issue, architect and implementer removed",
+    "reviewer_agents": "vulkan-validation-reviewer and bench-coverage-checker kept as helpers",
+    "design_specs": "optional, existing documents kept",
+    "pull_request_template": "kept",
+    "labels": "all kept",
+    "project": "new: Ahjo.Vulkan (number 5)",
+    "objectives": [
+      "A: Slang correctness",
+      "B: frame pacing",
+      "C: honest CI"
+    ],
+    "protected_paths": "defaults plus CI inputs",
+    "log_retention_days": "left at 4",
+    "local_allow_list": "git tag and gh release entries removed",
+    "ruleset_bypass": "pull requests only"
+  },
+  "installed": {
+    ".claude/skills/change-direction/SKILL.md": "9c81c4b9b9522944d7a9ced80e5c6d699ab23ff4",
+    ".agents/skills/change-direction/SKILL.md": "9c81c4b9b9522944d7a9ced80e5c6d699ab23ff4",
+    ".claude/skills/drive-objectives/SKILL.md": "c225c14d1e2e7a577c5b418ab91b688046534412",
+    ".agents/skills/drive-objectives/SKILL.md": "c225c14d1e2e7a577c5b418ab91b688046534412",
+    ".claude/skills/execute-objective/SKILL.md": "080a162968c893c9004ee4ed0f5a26cf6cc04cef",
+    ".agents/skills/execute-objective/SKILL.md": "080a162968c893c9004ee4ed0f5a26cf6cc04cef",
+    ".claude/skills/improve-savotta/SKILL.md": "39fcd2061d969eb8e6ed1ff7c58eef0c94d2a9bf",
+    ".agents/skills/improve-savotta/SKILL.md": "39fcd2061d969eb8e6ed1ff7c58eef0c94d2a9bf",
+    ".claude/skills/progress-report/SKILL.md": "526759824c40f033e00b16d2a164b91add165492",
+    ".agents/skills/progress-report/SKILL.md": "526759824c40f033e00b16d2a164b91add165492",
+    ".claude/skills/request-decision/SKILL.md": "47c1e01908479187ed79f900bf64565ef281bf3d",
+    ".agents/skills/request-decision/SKILL.md": "47c1e01908479187ed79f900bf64565ef281bf3d",
+    ".claude/skills/resume-objective/SKILL.md": "1f5ed537845322b78b06f01b5108784fc6f04b93",
+    ".agents/skills/resume-objective/SKILL.md": "1f5ed537845322b78b06f01b5108784fc6f04b93",
+    "contract": "954d6214bcb6b04c063a402279350a0d1597f770"
+  }
+}

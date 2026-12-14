@@ -1,6 +1,6 @@
 # docs/design/ — spec-driven design docs
 
-Non-trivial design work produces a paired spec + plan here, named after the GitHub issue that drives it:
+Larger design work may produce a paired spec + plan here, named after the GitHub issue that drives it. It is never a gate:
 
 - `specs/YYYY-MM-DD-issue-NN-<topic>-design.md` — the design spec: **what and why**
 - `plans/YYYY-MM-DD-issue-NN-<topic>.md` — the implementation plan: **how**
@@ -20,4 +20,4 @@ A plan is executable without re-deciding anything:
 
 - Numbered steps, each naming the exact files touched and the exact change (signatures, member names, message shapes — not "update the interface").
 - A tests step describing the concrete cases to add, and a benchmarks/docs step when hot paths or public API change.
-- Anything the architect deliberately left open is marked as such; the implementer stops and asks rather than improvising design.
+- Anything deliberately left open is marked as such, so whoever implements it settles it knowingly, or asks when it exceeds their authority.
